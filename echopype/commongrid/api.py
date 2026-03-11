@@ -391,11 +391,16 @@ def compute_NASC(
 
     # If dataset has position information
     # propagate this to the final NASC dataset
-    ds_NASC = _get_reduced_positions(ds_Sv, ds_NASC, "NASC", dist_interval)
+    try:
+        ds_NASC = _get_reduced_positions(ds_Sv, ds_NASC, "NASC", dist_interval)
+    except Exception as e:
+        warnings.warn(f"Error in getting reduced positions: {e}", stacklevel=2)
 
     # Set ping time binning information
     ds_NASC["ping_time"] = (["distance"], raw_NASC["ping_time"].data, ds_Sv["ping_time"].attrs)
-    freq = ds_Sv["frequency_nominal"]
+    # Drop any ping_time coord from frequency_nominal: ping_time is now a data
+    # variable on the distance dim, and a conflicting coord raises MergeError.
+    freq = ds_Sv["frequency_nominal"].drop_vars("ping_time", errors="ignore")
 
     if "channel" in ds_NASC.dims:
         ds_NASC["frequency_nominal"] = freq.sel(channel=ds_NASC["channel"])
@@ -420,6 +425,7 @@ def compute_NASC(
     ds_NASC.attrs["time_coverage_end"] = np.datetime_as_string(
         ds_Sv["ping_time"].max().values, timezone="UTC"
     )
+    ds_NASC.attrs["distance_max"] = float(dist_max.values)
     ds_NASC.attrs["geospatial_lat_min"] = round(float(ds_Sv["latitude"].min().values), 5)
     ds_NASC.attrs["geospatial_lat_max"] = round(float(ds_Sv["latitude"].max().values), 5)
     ds_NASC.attrs["geospatial_lon_min"] = round(float(ds_Sv["longitude"].min().values), 5)
