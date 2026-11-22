@@ -1,3 +1,8 @@
+> **oceanstream-echopype** is OceanStream's fork of [echopype](https://github.com/OSOceanAcoustics/echopype), published for the [oceanstream](https://pypi.org/project/oceanstream/) package (`pip install "oceanstream[echodata]"` installs it).
+> It installs the same `echopype` import package as upstream echopype, so uninstall `echopype` before installing it.
+> The fork's changes and their upstream status are listed in [UPSTREAM_STATUS.md](https://github.com/OceanStreamIO/echopype/blob/oceanstream-integration/UPSTREAM_STATUS.md).
+> Report problems with the fork at [OceanStreamIO/echopype](https://github.com/OceanStreamIO/echopype/issues). The upstream README follows.
+
 <div align="center">
   <img src="https://raw.githubusercontent.com/OSOceanAcoustics/echopype/master/docs/source/_static/echopype_logo_banner.png" width="400">
 </div>
