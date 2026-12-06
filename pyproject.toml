@@ -138,6 +138,7 @@ cache_dir = ".cache"
 markers = [
     "unit: marks tests as unit tests",
     "integration: marks tests as integration tests",
+    "network: downloads public raw files on first use; skipped when offline",
 ]
 
 # Show each distinct warning once during the pytest session.
