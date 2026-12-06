@@ -249,10 +249,9 @@ def get_distance_from_latlon(ds_Sv):
 
     df_latlon_nonan["dist"] = df_latlon_nonan.apply(
         lambda x: distance.distance(
-            (x["latitude"], x["longitude"]),
-            (x["latitude_prev"], x["longitude_prev"])
+            (x["latitude"], x["longitude"]), (x["latitude_prev"], x["longitude_prev"])
         ).nm,
-        axis=1
+        axis=1,
     )
 
     # Merge distances back and compute cumulative distance
