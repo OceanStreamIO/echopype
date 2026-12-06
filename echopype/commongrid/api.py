@@ -2,7 +2,7 @@
 Functions for enhancing the spatial and temporal coherence of data.
 """
 
-import logging
+import warnings
 from typing import Literal
 
 import numpy as np
@@ -10,20 +10,23 @@ import pandas as pd
 import xarray as xr
 
 from ..consolidate.api import POSITION_VARIABLES
+from ..qc.api import coerce_increasing_time, exist_reversed_time
 from ..utils.prov import add_processing_level, echopype_prov_attrs, insert_input_processing_level
 from .utils import (
     _convert_bins_to_interval_index,
     _get_reduced_positions,
+    _lin2log,
+    _log2lin,
     _parse_x_bin,
     _set_MVBS_attrs,
     _set_var_attrs,
     _setup_and_validate,
+    _weighted_mean_kernel,
     compute_raw_MVBS,
     compute_raw_NASC,
     get_distance_from_latlon,
+    ping_time_bin_parsing_and_conversion,
 )
-
-logger = logging.getLogger(__name__)
 
 
 @add_processing_level("L3*")
@@ -159,38 +162,12 @@ def compute_MVBS(
     if range_var == "echo_range" and "water_level" in ds_Sv.data_vars:
         ds_MVBS["water_level"] = ds_Sv["water_level"]
 
-    # ping_time_bin parsing and conversions
-    # Need to convert between pd.Timedelta and np.timedelta64 offsets/frequency strings
-    # https://xarray.pydata.org/en/stable/generated/xarray.Dataset.resample.html
-    # https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.Series.resample.html
-    # https://pandas.pydata.org/docs/reference/api/pandas.Timedelta.html
-    # https://pandas.pydata.org/docs/reference/api/pandas.Timedelta.resolution_string.html
-    # https://pandas.pydata.org/pandas-docs/stable/user_guide/timeseries.html#dateoffset-objects
-    # https://numpy.org/devdocs/reference/arrays.datetime.html#datetime-units
-    timedelta_units = {
-        "d": {"nptd64": "D", "unitstr": "day"},
-        "h": {"nptd64": "h", "unitstr": "hour"},
-        "t": {"nptd64": "m", "unitstr": "minute"},
-        "min": {"nptd64": "m", "unitstr": "minute"},
-        "s": {"nptd64": "s", "unitstr": "second"},
-        "l": {"nptd64": "ms", "unitstr": "millisecond"},
-        "ms": {"nptd64": "ms", "unitstr": "millisecond"},
-        "u": {"nptd64": "us", "unitstr": "microsecond"},
-        "us": {"nptd64": "ms", "unitstr": "millisecond"},
-        "n": {"nptd64": "ns", "unitstr": "nanosecond"},
-        "ns": {"nptd64": "ms", "unitstr": "millisecond"},
-    }
-    ping_time_bin_td = pd.Timedelta(ping_time_bin)
-    # res = resolution (most granular time unit)
-    ping_time_bin_resunit = ping_time_bin_td.resolution_string.lower()
-    ping_time_bin_resvalue = int(
-        ping_time_bin_td / np.timedelta64(1, timedelta_units[ping_time_bin_resunit]["nptd64"])
-    )
-    ping_time_bin_resunit_label = timedelta_units[ping_time_bin_resunit]["unitstr"]
-
     # Attach attributes
     _set_MVBS_attrs(ds_MVBS)
     ds_MVBS[range_var].attrs = {"long_name": "Range distance", "units": "m"}
+    ping_time_bin_resvalue, ping_time_bin_resunit_label = ping_time_bin_parsing_and_conversion(
+        ping_time_bin
+    )
     ds_MVBS["Sv"] = ds_MVBS["Sv"].assign_attrs(
         {
             "cell_methods": (
@@ -208,8 +185,15 @@ def compute_MVBS(
     prov_dict = echopype_prov_attrs(process_type="processing")
     prov_dict["processing_function"] = "commongrid.compute_MVBS"
     ds_MVBS = ds_MVBS.assign_attrs(prov_dict)
-    ds_MVBS["frequency_nominal"] = ds_Sv["frequency_nominal"]  # re-attach frequency_nominal
-    ds_MVBS["channel"] = ds_Sv["channel"]  # re-attach channel
+
+    # Preserve the channel order returned by compute_raw_MVBS and align
+    # frequency_nominal to that order.
+    freq = ds_Sv["frequency_nominal"]
+
+    if "channel" in ds_MVBS.dims:
+        ds_MVBS["frequency_nominal"] = freq.sel(channel=ds_MVBS["channel"])
+    else:
+        ds_MVBS["frequency_nominal"] = freq
 
     ds_MVBS = insert_input_processing_level(ds_MVBS, input_ds=ds_Sv)
 
@@ -217,7 +201,7 @@ def compute_MVBS(
 
 
 @add_processing_level("L3*")
-def compute_MVBS_index_binning(ds_Sv, range_sample_num=100, ping_num=100, use_gpu="auto"):
+def compute_MVBS_index_binning(ds_Sv, range_sample_num=100, ping_num=100):
     """
     Compute Mean Volume Backscattering Strength (MVBS)
     based on intervals of ``range_sample`` and ping number (``ping_num``) specified in index number.
@@ -234,108 +218,31 @@ def compute_MVBS_index_binning(ds_Sv, range_sample_num=100, ping_num=100, use_gp
         number of samples to average along the ``range_sample`` dimension, default to 100
     ping_num : int
         number of pings to average, default to 100
-    use_gpu : bool or {"auto"}, default "auto"
-        GPU acceleration strategy:
-
-        * ``"auto"`` — use GPU when CuPy + CUDA are available.
-        * ``True``   — require GPU; raises ``RuntimeError`` if unavailable.
-        * ``False``  — force CPU-only computation.
 
     Returns
     -------
     A dataset containing bin-averaged Sv
     """
-    from ..utils.gpu import resolve_use_gpu
+    da_sv = 10 ** (ds_Sv["Sv"] / 10)  # average should be done in linear domain
+    da = 10 * np.log10(
+        da_sv.coarsen(ping_time=ping_num, range_sample=range_sample_num, boundary="pad").mean()
+    )
 
-    _do_gpu = resolve_use_gpu(use_gpu)
-
-    if _do_gpu:
-        from .gpu_mvbs import mvbs_index_binning_gpu
-
-        sv_da = ds_Sv["Sv"]
-        channels = sv_da["channel"].values if "channel" in sv_da.dims else [None]
-        mvbs_list = []
-        for ch in channels:
-            sv_ch = sv_da.sel(channel=ch) if ch is not None else sv_da
-            sv_np = sv_ch.values  # (ping_time, range_sample)
-            if hasattr(sv_ch, "chunks") and sv_ch.chunks is not None:
-                sv_np = sv_ch.values  # triggers dask compute
-            mvbs_np = mvbs_index_binning_gpu(sv_np, ping_num=ping_num,
-                                             range_sample_num=range_sample_num)
-            mvbs_list.append(mvbs_np)
-
-        # Stack and wrap in xr.DataArray matching the standard output
-        mvbs_arr = np.stack(mvbs_list, axis=0) if len(mvbs_list) > 1 else mvbs_list[0][np.newaxis]
-        n_out_ping, n_out_range = mvbs_arr.shape[-2], mvbs_arr.shape[-1]
-
-        # Build coarsened coordinates
-        ping_time_vals = sv_da["ping_time"].values
-        coarsened_ping = ping_time_vals[::ping_num][:n_out_ping]
-        coarsened_range_sample = np.arange(n_out_range)
-
-        da = xr.DataArray(
-            data=10 * np.log10(10 ** (mvbs_arr / 10)),  # already in dB — identity
-            dims=["channel", "ping_time", "range_sample"] if "channel" in sv_da.dims
-            else ["ping_time", "range_sample"],
-            coords=(
-                {"channel": sv_da["channel"], "ping_time": coarsened_ping,
-                 "range_sample": ("range_sample", coarsened_range_sample,
-                                  {"long_name": "Along-range sample number, base 0"})}
-                if "channel" in sv_da.dims else
-                {"ping_time": coarsened_ping,
-                 "range_sample": ("range_sample", coarsened_range_sample,
-                                  {"long_name": "Along-range sample number, base 0"})}
-            ),
-            name="Sv",
+    # Attach attributes and coarsened echo_range
+    da.name = "Sv"
+    ds_MVBS = da.to_dataset()
+    ds_MVBS.coords["range_sample"] = (
+        "range_sample",
+        np.arange(ds_MVBS["range_sample"].size),
+        {"long_name": "Along-range sample number, base 0"},
+    )  # reset range_sample to start from 0
+    ds_MVBS["echo_range"] = (
+        ds_Sv["echo_range"]
+        .coarsen(  # binned echo_range (use first value in each average bin)
+            ping_time=ping_num, range_sample=range_sample_num, boundary="pad"
         )
-        da.values[:] = mvbs_arr  # direct assignment (already dB)
-        ds_MVBS = da.to_dataset()
-
-        # Coarsened echo_range — take first value in each bin
-        er = ds_Sv["echo_range"]
-        if "channel" in er.dims:
-            er_list = []
-            for ch in channels:
-                er_ch = er.sel(channel=ch).values[:ping_num * n_out_ping, :range_sample_num * n_out_range]
-                er_ch = er_ch.reshape(n_out_ping, ping_num, n_out_range, range_sample_num)
-                er_list.append(np.nanmin(er_ch, axis=(1, 3)))
-            er_coarsened = np.stack(er_list, axis=0)
-            ds_MVBS["echo_range"] = xr.DataArray(
-                er_coarsened, dims=["channel", "ping_time", "range_sample"],
-                coords={"channel": sv_da["channel"], "ping_time": coarsened_ping,
-                         "range_sample": coarsened_range_sample},
-            )
-        else:
-            er_np = er.values[:ping_num * n_out_ping, :range_sample_num * n_out_range]
-            er_np = er_np.reshape(n_out_ping, ping_num, n_out_range, range_sample_num)
-            ds_MVBS["echo_range"] = xr.DataArray(
-                np.nanmin(er_np, axis=(1, 3)), dims=["ping_time", "range_sample"],
-                coords={"ping_time": coarsened_ping, "range_sample": coarsened_range_sample},
-            )
-
-        logger.info("compute_MVBS_index_binning: used GPU path")
-    else:
-        da_sv = 10 ** (ds_Sv["Sv"] / 10)  # average should be done in linear domain
-        da = 10 * np.log10(
-            da_sv.coarsen(
-                ping_time=ping_num, range_sample=range_sample_num, boundary="pad"
-            ).mean(skipna=True)
-        )
-        da.name = "Sv"
-        ds_MVBS = da.to_dataset()
-        ds_MVBS.coords["range_sample"] = (
-            "range_sample",
-            np.arange(ds_MVBS["range_sample"].size),
-            {"long_name": "Along-range sample number, base 0"},
-        )
-        ds_MVBS["echo_range"] = (
-            ds_Sv["echo_range"]
-            .coarsen(
-                ping_time=ping_num, range_sample=range_sample_num, boundary="pad"
-            )
-            .min(skipna=True)
-        )
-
+        .min()
+    )
     _set_MVBS_attrs(ds_MVBS)
     ds_MVBS["Sv"] = ds_MVBS["Sv"].assign_attrs(
         {
@@ -359,7 +266,8 @@ def compute_MVBS_index_binning(ds_Sv, range_sample_num=100, ping_num=100, use_gp
     prov_dict = echopype_prov_attrs(process_type="processing")
     prov_dict["processing_function"] = "commongrid.compute_MVBS_index_binning"
     ds_MVBS = ds_MVBS.assign_attrs(prov_dict)
-    ds_MVBS["frequency_nominal"] = ds_Sv["frequency_nominal"]  # re-attach frequency_nominal
+
+    ds_MVBS["frequency_nominal"] = ds_Sv["frequency_nominal"]
 
     ds_MVBS = insert_input_processing_level(ds_MVBS, input_ds=ds_Sv)
 
@@ -410,7 +318,7 @@ def compute_NASC(
     Notes
     -----
     The NASC computation implemented here generally corresponds to the Echoview algorithm PRC_NASC
-    https://support.echoview.com/WebHelp/Reference/Algorithms/Analysis_Variables/PRC_ABC_and_PRC_NASC.htm#PRC_NASC  # noqa
+    https://support.echoview.com/WebHelp/Reference/Algorithms/Analysis_Variables/PRC_ABC_and_PRC_NASC.htm#PRC_NASC
     The difference is that since in echopype masking of the Sv dataset is done explicitly using
     functions in the ``mask`` subpackage, the computation only involves computing the
     mean Sv and the mean height within each cell, where some Sv "pixels" may have been
@@ -421,8 +329,8 @@ def compute_NASC(
     Therefore, both regular and irregular horizontal distance in the Sv dataset are allowed.
     This is different from Echoview's assumption of constant ping rate, vessel speed, and sample
     thickness when computing mean Sv
-    (see https://support.echoview.com/WebHelp/Reference/Algorithms/Analysis_Variables/Sv_mean.htm#Conversions).  # noqa
-    """
+    (see https://support.echoview.com/WebHelp/Reference/Algorithms/Analysis_Variables/Sv_mean.htm#Conversions).
+    """  # noqa: E501
     # Set range_var to be 'depth'
     range_var = "depth"
 
@@ -486,15 +394,18 @@ def compute_NASC(
     try:
         ds_NASC = _get_reduced_positions(ds_Sv, ds_NASC, "NASC", dist_interval)
     except Exception as e:
-        logger.warning(f"Error in getting reduced positions: {e}")
+        warnings.warn(f"Error in getting reduced positions: {e}", stacklevel=2)
 
     # Set ping time binning information
     ds_NASC["ping_time"] = (["distance"], raw_NASC["ping_time"].data, ds_Sv["ping_time"].attrs)
+    # Drop any ping_time coord from frequency_nominal: ping_time is now a data
+    # variable on the distance dim, and a conflicting coord raises MergeError.
+    freq = ds_Sv["frequency_nominal"].drop_vars("ping_time", errors="ignore")
 
-    # Drop ping_time coord from frequency_nominal to avoid MergeError
-    # (ping_time was reassigned as a data variable on the distance dim above)
-    _freq_nom = ds_Sv["frequency_nominal"].drop_vars("ping_time", errors="ignore")
-    ds_NASC["frequency_nominal"] = _freq_nom
+    if "channel" in ds_NASC.dims:
+        ds_NASC["frequency_nominal"] = freq.sel(channel=ds_NASC["channel"])
+    else:
+        ds_NASC["frequency_nominal"] = freq
 
     # Attach attributes
     _set_var_attrs(
@@ -523,5 +434,209 @@ def compute_NASC(
     return ds_NASC
 
 
-def regrid():
-    return 1
+def resample_to_geometry(
+    ds_Sv,
+    target_variable: str = "Sv",
+    is_log: bool = True,
+    target_channel: str | None = None,
+    target_grid: xr.DataArray | None = None,
+):
+    """
+    Regrids a variable across all channels in an Sv or Sp dataset to
+    a common range geometry specified by either a target channel or a custom target grid.
+    Ping time is assumed identical for all input channels.
+
+    Parameters
+    ----------
+    ds_Sv : xr.Dataset
+        Input Dataset containing Sv data
+
+    target_variable : str, default "Sv"
+        Name of the variable to resample. The variable must exist in
+        ``ds_Sv``.
+
+    is_log : bool, default True
+        Whether ``target_variable`` contains logarithmic values. If True,
+        values are converted to the linear domain before weighted averaging
+        and converted back afterward.
+
+    target_channel : str, optional
+        Channel used as reference grid. Must be provided if target_grid is None.
+
+    target_grid : xr.DataArray, optional
+        Custom range grid. Must be provided if ``target_channel`` is None.
+        The grid may have dimension ``("range_sample",)`` for a common
+        grid across all pings, or ``("ping_time", "range_sample")`` for
+        a ping-dependent grid. Its ``range_sample`` length may differ
+        from that of the input dataset.
+
+    Returns
+    -------
+    xr.Dataset
+        A new Dataset where all channels share the same `ping_time`,
+        `range_sample`, and `echo_range` as the target.
+        `ping_time` is assumed identical across all input channels
+        and preserved throughout the resampling process.
+        The resulting target geometry, whether specified using
+        `target_channel`` or `target_grid`, can be retrieved with
+        `target_grid = regridded_ds["echo_range"]`.
+    """
+
+    if target_variable not in ds_Sv:
+        raise ValueError(
+            f"'{target_variable}' is not a variable in the input dataset. "
+            f"Available variables are: {list(ds_Sv.data_vars)}"
+        )
+
+    if target_variable != "Sv":
+        warnings.warn(
+            f"Resampling '{target_variable}' with overlap-weighted averaging. "
+            "This function is primarily intended and validated for Sv. "
+            "Ensure that `is_log` correctly describes the variable's domain. "
+            "Angle variables are resampled geometrically, and this is not "
+            "physically equivalent to recomputing angles from complex data.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if (target_channel is None) == (target_grid is None):
+        raise ValueError("Provide exactly one of target_channel or target_grid.")
+
+    if exist_reversed_time(ds_Sv, "ping_time"):
+        warnings.warn(
+            "Reversed ping_time values detected. The ping_time variable "
+            "has been modified to increase monotonically before resampling. "
+            "See echopype.qc.coerce_increasing_time() for detail.",
+            UserWarning,
+        )
+        coerce_increasing_time(ds_Sv)
+
+    channels = ds_Sv.channel.values
+
+    expected_dims = {"channel", "ping_time", "range_sample"}
+    actual_dims = set(ds_Sv[target_variable].dims)
+    if actual_dims != expected_dims:
+        raise ValueError(
+            f"Target variable '{target_variable}' must have exactly the dimensions "
+            f"('channel', 'ping_time', 'range_sample'). Found: {ds_Sv[target_variable].dims}"
+        )
+
+    if target_channel and target_channel not in channels:
+        raise ValueError(f"{target_channel} is not part of the channel names in : {channels}")
+
+    valid_target_grid_dims = {
+        ("range_sample",),
+        ("ping_time", "range_sample"),
+        ("range_sample", "ping_time"),
+    }
+
+    if target_grid is not None and target_grid.dims not in valid_target_grid_dims:
+        raise ValueError(
+            "target_grid must have dimensions ('range_sample',) or "
+            "('ping_time', 'range_sample'). "
+            f"Found: {target_grid.dims}"
+        )
+
+    da_var = ds_Sv[target_variable]
+
+    if target_channel:
+        ds_target = ds_Sv.sel(channel=target_channel).copy()
+        target_range_da = ds_target["echo_range"]
+    else:  # Target grid is given
+        target_range_da = target_grid
+
+    # Use a distinct core dimension so the target grid may have a
+    # different length from the input range_sample dimension.
+    target_range_da = target_range_da.rename({"range_sample": "target_range_sample"})
+
+    target_range_size = target_range_da.sizes["target_range_sample"]
+
+    # List to hold the aligned DataArrays
+    aligned_arrays = []
+
+    for channel in channels:
+
+        ds_source = da_var.sel(channel=channel)
+
+        if is_log:
+            source_linear = _log2lin(ds_source)
+        else:
+            source_linear = ds_source
+        source_range_da = ds_Sv["echo_range"].sel(channel=channel)
+
+        # Apply weighted mean resampling as ufunc
+        result_linear = xr.apply_ufunc(
+            _weighted_mean_kernel,
+            target_range_da,
+            source_range_da,
+            source_linear,
+            input_core_dims=[
+                ["target_range_sample"],
+                ["range_sample"],
+                ["range_sample"],
+            ],
+            output_core_dims=[["target_range_sample"]],
+            vectorize=True,
+            dask="parallelized",
+            output_dtypes=[np.float64],
+            dask_gufunc_kwargs={
+                "output_sizes": {
+                    "target_range_sample": target_range_size,
+                }
+            },
+        )
+
+        result_linear = result_linear.rename({"target_range_sample": "range_sample"}).assign_coords(
+            range_sample=np.arange(target_range_size)
+        )
+
+        # Convert back to log domain
+        if is_log:
+            result_linear = result_linear.where(result_linear > 0)
+            resample_variable = _lin2log(result_linear)
+        else:
+            resample_variable = result_linear
+
+        resample_variable.name = target_variable
+        resample_variable = resample_variable.assign_coords(channel=channel)
+
+        aligned_arrays.append(resample_variable)
+
+    ds_combined = xr.concat(aligned_arrays, dim="channel")
+
+    target_range_output = target_range_da.rename(
+        {"target_range_sample": "range_sample"}
+    ).assign_coords(range_sample=np.arange(target_range_size))
+
+    echo_range_aligned = target_range_output.broadcast_like(ds_combined)
+    echo_range_aligned = echo_range_aligned.transpose(*ds_combined.dims)
+
+    new_ds = xr.Dataset(
+        data_vars={
+            target_variable: ds_combined,
+            "echo_range": echo_range_aligned,
+            "frequency_nominal": ds_Sv["frequency_nominal"],
+        },
+        coords={
+            "channel": ds_Sv["channel"],
+        },
+    )
+    if "water_level" in ds_Sv:
+        new_ds["water_level"] = ds_Sv["water_level"]
+
+    # Attach attributes
+    new_ds[target_variable].attrs = ds_Sv[target_variable].attrs
+
+    if target_channel:
+        new_ds[target_variable].attrs["resampling_mode"] = "target_channel"
+        new_ds[target_variable].attrs["target_channel"] = target_channel
+    else:
+        new_ds[target_variable].attrs["resampling_mode"] = "target_grid"
+
+    prov_dict = echopype_prov_attrs(process_type="processing")
+    prov_dict["processing_function"] = "commongrid.resample_to_geometry"
+    new_ds = new_ds.assign_attrs(prov_dict)
+    new_ds = insert_input_processing_level(new_ds, ds_Sv)
+    new_ds["echo_range"].attrs = ds_Sv["echo_range"].attrs
+
+    return new_ds

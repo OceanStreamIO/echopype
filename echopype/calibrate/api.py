@@ -1,9 +1,11 @@
+import warnings
+
 import numpy as np
 import xarray as xr
 
+from ..core import SONAR_MODELS
 from ..echodata import EchoData
-from ..echodata.simrad import check_input_args_combination
-from ..utils.log import _init_logger
+from ..echodata.simrad import check_input_args_combination, retrieve_correct_beam_group
 from ..utils.prov import echopype_prov_attrs, source_files_vars
 from .calibrate_azfp import CalibrateAZFP
 from .calibrate_ek import CalibrateEK60, CalibrateEK80
@@ -12,109 +14,11 @@ CALIBRATOR = {
     "EK60": CalibrateEK60,
     "EK80": CalibrateEK80,
     "AZFP": CalibrateAZFP,
+    "AZFP6": CalibrateAZFP,
     "ES70": CalibrateEK60,
     "ES80": CalibrateEK80,
     "EA640": CalibrateEK80,
 }
-
-logger = _init_logger(__name__)
-
-
-def _to_vec(da, ch_idx, n_pings):
-    """Extract a 1-D ``(n_pings,)`` float64 vector from an xarray DataArray.
-
-    Handles DataArrays with or without a ``channel`` dimension and varying
-    dim order (e.g. ``transmit_power`` is ``(channel, ping_time)``).
-    """
-    if "channel" in da.dims:
-        v = da.isel(channel=ch_idx)
-    else:
-        v = da
-    val = np.atleast_1d(v.values.ravel()).astype(np.float64)
-    if val.size == 1:
-        val = np.full(n_pings, val[0])
-    return val
-
-
-def _compute_sv_gpu_ek80(echodata, cal_obj):
-    """GPU-accelerated Sv for EK80 CW complex mode.
-
-    Uses the already-initialised *cal_obj* (``CalibrateEK80``) to read
-    calibration parameters, then computes Sv per channel on GPU via
-    :func:`~echopype.calibrate.gpu_cal.compute_sv_from_complex_gpu`.
-
-    Returns an ``xr.Dataset`` with the same structure as the standard path.
-    """
-    from .ek80_complex import get_filter_coeff, get_tau_effective, get_transmit_signal
-    from .gpu_cal import compute_sv_from_complex_gpu
-    from .range import range_mod_TVG_EK
-
-    beam = echodata[cal_obj.ed_beam_group].sel(channel=cal_obj.chan_sel)
-    vend = echodata["Vendor_specific"].sel(channel=cal_obj.chan_sel)
-
-    # Calibration scalars
-    z_et = float(cal_obj.cal_params["impedance_transducer"].values.flat[0])
-    z_er = float(cal_obj.cal_params["impedance_transceiver"].values.flat[0])
-    n_beams = int(beam["beam"].size)
-
-    sound_speed_da = cal_obj.env_params["sound_speed"]
-    absorption_da = cal_obj.env_params["sound_absorption"]
-    range_meter = cal_obj.range_meter
-    tvg_mod = range_mod_TVG_EK(echodata, cal_obj.ed_beam_group, range_meter, sound_speed_da)
-
-    # Effective pulse length
-    tx_coeff = get_filter_coeff(vend)
-    fs = cal_obj.cal_params["receiver_sampling_frequency"]
-    tx, tx_time = get_transmit_signal(beam, tx_coeff, "CW", fs)
-    tau_eff = get_tau_effective(
-        ytx_dict=tx,
-        fs_deci_dict={k: 1 / np.diff(v[:2]) for (k, v) in tx_time.items()},
-        waveform_mode="CW",
-        channel=cal_obj.chan_sel,
-        ping_time=beam["ping_time"],
-    )
-    ch_GPT = (vend["transceiver_type"] == "GPT").compute()
-    tau_eff[ch_GPT] = beam["transmit_duration_nominal"][ch_GPT].isel(ping_time=0)
-
-    # Per-channel GPU Sv
-    n_channels = beam.sizes["channel"]
-    n_pings = beam.sizes["ping_time"]
-    n_range = beam.sizes["range_sample"]
-    sv_all = np.empty((n_channels, n_pings, n_range), dtype=np.float64)
-
-    for ch in range(n_channels):
-        sv_all[ch] = compute_sv_from_complex_gpu(
-            beam["backscatter_r"].isel(channel=ch).values,
-            beam["backscatter_i"].isel(channel=ch).values,
-            tvg_mod.isel(channel=ch).values,
-            _to_vec(sound_speed_da, ch, n_pings),
-            _to_vec(absorption_da, ch, n_pings),
-            _to_vec(cal_obj.freq_center, ch, n_pings),
-            _to_vec(beam["transmit_power"], ch, n_pings),
-            _to_vec(cal_obj.cal_params["gain_correction"], ch, n_pings),
-            _to_vec(cal_obj.cal_params["equivalent_beam_angle"], ch, n_pings),
-            _to_vec(cal_obj.cal_params["sa_correction"], ch, n_pings),
-            _to_vec(tau_eff, ch, n_pings),
-            z_et, z_er, n_beams,
-        )
-
-    # Assemble output Dataset matching the standard calibration format
-    sv_da = xr.DataArray(
-        sv_all,
-        dims=["channel", "ping_time", "range_sample"],
-        coords={
-            "channel": beam["channel"],
-            "ping_time": beam["ping_time"],
-            "range_sample": beam["range_sample"],
-        },
-        name="Sv",
-    )
-    ds = sv_da.to_dataset()
-    ds = ds.merge(range_meter)
-    ds["frequency_nominal"] = beam["frequency_nominal"]
-    ds = cal_obj._add_params_to_output(ds)
-
-    return ds
 
 
 def _compute_cal(
@@ -125,63 +29,179 @@ def _compute_cal(
     ecs_file=None,
     waveform_mode=None,
     encode_mode=None,
-    use_gpu="auto",
+    assume_single_filter_time=None,
+    drop_last_hanning_zero=False,
 ):
     # Make waveform_mode "FM" equivalent to "BB"
     waveform_mode = "BB" if waveform_mode == "FM" else waveform_mode
 
-    # Check on waveform_mode and encode_mode inputs
+    # TODO: consolidate the below block with simrad.py::check_input_args_combination()
+    # Check on waveform_mode, encode_mode inputs, and assumption on single filter time
     if echodata.sonar_model == "EK80":
         if waveform_mode is None or encode_mode is None:
             raise ValueError("waveform_mode and encode_mode must be specified for EK80 calibration")
         check_input_args_combination(waveform_mode=waveform_mode, encode_mode=encode_mode)
-    elif echodata.sonar_model in ("EK60", "AZFP"):
+    elif echodata.sonar_model in ("EK60", "AZFP", "AZFP6"):
         if waveform_mode is not None and waveform_mode != "CW":
-            logger.warning(
+            warnings.warn(
                 "This sonar model transmits only narrowband signals (waveform_mode='CW'). "
                 "Calibration will be in CW mode",
+                category=UserWarning,
             )
         if encode_mode is not None and encode_mode != "power":
-            logger.warning(
+            warnings.warn(
                 "This sonar model only record data as power or power/angle samples "
                 "(encode_mode='power'). Calibration will be done on the power samples.",
+                category=UserWarning,
             )
 
-    # Set up calibration object
-    cal_obj = CALIBRATOR[echodata.sonar_model](
-        echodata,
-        env_params=env_params,
-        cal_params=cal_params,
-        ecs_file=ecs_file,
-        waveform_mode=waveform_mode,
-        encode_mode=encode_mode,
-    )
-
-    # Check Echodata Backscatter Size
-    cal_obj._check_echodata_backscatter_size()
-
-    # Perform calibration — optionally via GPU
-    from ..utils.gpu import resolve_use_gpu
-
-    _do_gpu = resolve_use_gpu(use_gpu)
+    # Check that assume_single_filter_time is correctly passed in.
     if (
-        _do_gpu
-        and cal_type == "Sv"
-        and echodata.sonar_model in ("EK80", "ES80", "EA640")
-        and waveform_mode == "CW"
-        and encode_mode == "complex"
-    ):
-        cal_ds = _compute_sv_gpu_ek80(echodata, cal_obj)
-        logger.info("compute_Sv: used GPU path (EK80 CW complex)")
-    elif cal_type == "Sv":
-        cal_ds = cal_obj.compute_Sv()
-    elif cal_type == "TS":
-        cal_ds = cal_obj.compute_TS()
-    else:
-        raise ValueError("cal_type must be Sv or TS")
+        echodata.sonar_model != "EK80" or encode_mode != "complex"
+    ) and assume_single_filter_time is not None:
+        raise ValueError("assume_single_filter_time can only be used on complex EK80 data.")
 
-    # Add attributes
-    def add_attrs(cal_type, ds):
+    # Compute calibration dataset
+    def _compute_cal_ds(echodata, slice_dict):
+        # Set up calibration object
+        cal_obj = CALIBRATOR[echodata.sonar_model](
+            echodata,
+            env_params=env_params,
+            cal_params=cal_params,
+            ecs_file=ecs_file,
+            waveform_mode=waveform_mode,
+            encode_mode=encode_mode,
+            drop_last_hanning_zero=drop_last_hanning_zero,
+            slice_dict=slice_dict,
+        )
+
+        # For alternative implementation in _compute_cal
+        # # Skip calibration if Ex80 data and cal_obj.beam has no valid ping_time
+        # if hasattr(cal_obj, "beam") and cal_obj.beam["ping_time"].size == 0:
+        #     return None
+
+        # Check Echodata backscatter data size and recommend chunking if data is too large
+        cal_obj._check_echodata_backscatter_size()
+
+        # Perform calibration
+        if cal_type == "Sv":
+            cal_ds = cal_obj.compute_Sv()
+        else:
+            cal_ds = cal_obj.compute_TS()
+
+        return cal_ds
+
+    # Calibrate as a single dataset if not Ex80
+    model_family = SONAR_MODELS[echodata.sonar_model]["family"]
+    if model_family not in ["Ex80"]:
+        cal_ds = _compute_cal_ds(echodata, slice_dict={})
+
+    # If Ex80
+    else:
+        # if only 1 filter_time exists
+        if len(echodata["Vendor_specific"]["filter_time"]) == 1:
+            cal_ds = _compute_cal_ds(echodata, slice_dict={})
+
+        # if multiple filter_time exists
+        else:
+            if assume_single_filter_time:
+                # Will use the first encountered filter coeffs
+
+                # TODO: move below to within __init__ of cal object
+                ed_beam_group = retrieve_correct_beam_group(
+                    echodata=echodata, waveform_mode=waveform_mode, encode_mode=encode_mode
+                )
+                transmit_duration_nominal = echodata[ed_beam_group]["transmit_duration_nominal"]
+                # Grab the first valid filter time for each channel
+                first_valid_filter_time_per_channel = {}
+                for channel in transmit_duration_nominal.channel.values:
+                    valid_ping_times = (
+                        transmit_duration_nominal.sel(channel=[channel])
+                        .dropna(dim="ping_time")
+                        .ping_time.values
+                    )
+                    first_valid_filter_time_per_channel[channel] = valid_ping_times[0]
+
+                slice_dict = {
+                    "first_valid_filter_time_per_channel": first_valid_filter_time_per_channel
+                }
+
+                cal_ds = _compute_cal_ds(echodata, slice_dict=slice_dict)
+
+            # TODO: check why below does not work when only 1 filter_time exists
+            else:
+                # Will loop through filter_time for each channel and calibrate separately then merge
+                cal_ds_list = []  # List to accumulate calibration output
+
+                ed_beam_group = retrieve_correct_beam_group(
+                    echodata=echodata, waveform_mode=waveform_mode, encode_mode=encode_mode
+                )
+
+                # Calibrate each valid channel and filter/ping time pairing
+                valid = (
+                    echodata[ed_beam_group]["transmit_duration_nominal"]
+                    .stack(pairs=("channel", "ping_time"))
+                    .dropna("pairs")
+                )
+                filter_times_all = np.sort(echodata["Vendor_specific"]["filter_time"].data)
+                for channel, group in valid.groupby("channel"):
+                    filter_times = np.intersect1d(group["ping_time"].values, filter_times_all)
+
+                    for start_time, next_time in zip(
+                        filter_times,
+                        # set again as datetime64[ns] since np.append sets times to int
+                        np.append(filter_times[1:], None).astype("datetime64[ns]"),
+                    ):
+                        end_time = (
+                            None if next_time is None else next_time - np.timedelta64(1, "ns")
+                        )
+
+                        # TODO: filter_time=beam_group_start_time: consolidate
+                        slice_dict = {}
+                        slice_dict["filter_time"] = start_time
+                        slice_dict["channel"] = channel
+                        slice_dict["beam_group_start_time"] = start_time
+                        slice_dict["beam_group_end_time"] = end_time
+
+                        # Calibrate and drop filter_time
+                        cal_ds_iteration = _compute_cal_ds(echodata, slice_dict)
+                        cal_ds_list.append(cal_ds_iteration.drop_vars("filter_time"))
+
+                # # Alternative?
+                # for channel in echodata[ed_beam_group]["channel"].values:
+                #     # get all filter_time for this channel
+                #     filter_time_ch = (
+                #         echodata["Vendor_specific"]["WBT_coeffs_real"].sel(channel=channel)
+                #         .dropna("filter_time", how='all')["filter_time"].data
+                #     )
+                #     for f_seq, filter_time in enumerate(filter_time_ch):
+                #         # If last filter_time, set end_time to None
+                #         if f_seq == len(filter_time_ch) - 1:
+                #             end_time = None
+                #         else:
+                #             end_time = filter_time_ch[f_seq + 1] - np.timedelta64(1, "ns")
+
+                #         # TODO: filter_time=beam_group_start_time: consolidate
+                #         slice_dict = {}
+                #         slice_dict["filter_time"] = filter_time
+                #         slice_dict["channel"] = channel
+                #         slice_dict["beam_group_start_time"] = filter_time
+                #         slice_dict["beam_group_end_time"] = end_time
+
+                #         # Calibrate and drop filter_time
+                #         cal_ds_iteration = _compute_cal_ds(echodata, slice_dict)
+                #         if cal_ds_iteration is not None:
+                #             cal_ds_list.append(cal_ds_iteration.drop_vars("filter_time"))
+
+                # Merge across both channel and ping time dimensions
+                cal_ds = xr.merge(
+                    cal_ds_list,
+                    join="outer",
+                    compat="no_conflicts",
+                )
+
+    # Add attributes  # TODO: move outside of _compute_cal
+    def _add_attrs(cal_type, ds):
         """Add attributes to backscattering strength dataset.
         cal_type: Sv or TS
         """
@@ -202,7 +222,7 @@ def _compute_cal(
                 }
             )
 
-    add_attrs(cal_type, cal_ds)
+    _add_attrs(cal_type, cal_ds)
 
     # Add provinance
     # Provenance source files may originate from raw files (echodata.source_files)
@@ -230,7 +250,7 @@ def _compute_cal(
     return cal_ds
 
 
-def compute_Sv(echodata: EchoData, use_gpu="auto", **kwargs) -> xr.Dataset:
+def compute_Sv(echodata: EchoData, **kwargs) -> xr.Dataset:
     """
     Compute volume backscattering strength (Sv) from raw data.
 
@@ -242,16 +262,6 @@ def compute_Sv(echodata: EchoData, use_gpu="auto", **kwargs) -> xr.Dataset:
     ----------
     echodata : EchoData
         An `EchoData` object created by using `open_raw` or `open_converted`
-
-    use_gpu : bool or {"auto"}, default "auto"
-        GPU acceleration strategy:
-
-        * ``"auto"`` — use GPU when CuPy + CUDA are available (transparent).
-        * ``True``   — require GPU; raises ``RuntimeError`` if unavailable.
-        * ``False``  — force CPU-only computation.
-
-        Currently GPU-accelerated for EK80/ES80/EA640 with
-        ``waveform_mode="CW"`` and ``encode_mode="complex"``.
 
     env_params : dict, optional
         Environmental parameters needed for calibration.
@@ -300,6 +310,16 @@ def compute_Sv(echodata: EchoData, use_gpu="auto", **kwargs) -> xr.Dataset:
         - `"power"` for power/angle samples, only allowed when
           the echosounder is configured for narrowband transmission
 
+    assume_single_filter_time : boolean, optional
+        If true, filter coefficients and decimation values will be used from the first
+        filter time. If false, all filter times will be used.
+        This can only be used for complex EK80 calibration.
+
+    drop_last_hanning_zero: bool, default False
+        If true, uses the pyEcholab implementation of dropping the hanning window's
+        last index value (which is zero). Else, follows the CRIMAC implementation and
+        keeps the last zero. This is here for CI test purposes.
+
     Returns
     -------
     xr.Dataset
@@ -326,7 +346,7 @@ def compute_Sv(echodata: EchoData, use_gpu="auto", **kwargs) -> xr.Dataset:
     EchoData object provided, if it exists. If `water_level` is not returned,
     it must be set using `EchoData.update_platform()`.
     """
-    return _compute_cal(cal_type="Sv", echodata=echodata, use_gpu=use_gpu, **kwargs)
+    return _compute_cal(cal_type="Sv", echodata=echodata, **kwargs)
 
 
 def compute_TS(echodata: EchoData, **kwargs):
@@ -388,6 +408,15 @@ def compute_TS(echodata: EchoData, **kwargs):
         - `"complex"` for complex samples
         - `"power"` for power/angle samples, only allowed when
           the echosounder is configured for narrowband transmission
+
+    assume_single_filter_time : boolean, optional
+        If true, filter coefficients and decimation values will be used from the first
+        filter time. If false, all filter times will be used.
+
+    drop_last_hanning_zero: bool, default False
+        If true, uses the pyEcholab implementation of dropping the hanning window's
+        last index value (which is zero). Else, follows the CRIMAC implementation and
+        keeps the last zero. This is here for CI test purposes.
 
     Returns
     -------

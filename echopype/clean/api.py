@@ -2,6 +2,7 @@
 Functions for reducing variabilities in backscatter data.
 """
 
+import warnings
 from functools import partial
 
 import numpy as np
@@ -9,7 +10,6 @@ import xarray as xr
 
 from ..commongrid.utils import _parse_x_bin
 from ..utils.compute import _lin2log, _log2lin
-from ..utils.log import _init_logger
 from ..utils.prov import add_processing_level, echopype_prov_attrs, insert_input_processing_level
 from .transient_noise.transient_fielding import transient_noise_fielding
 from .transient_noise.transient_matecho import transient_noise_matecho
@@ -23,8 +23,6 @@ from .utils import (
     index_binning_pool_Sv,
     pool_Sv,
 )
-
-logger = _init_logger(__name__)
 
 
 def mask_transient_noise(
@@ -78,7 +76,7 @@ def mask_transient_noise(
 
     Additionally, this code was derived from echopy's numpy single-channel implementation of
     transient noise masking and translated into xarray code:
-    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_transient.py # noqa
+    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_transient.py
 
     Examples
     --------
@@ -116,7 +114,7 @@ def mask_transient_noise(
     do a completely index based nanmean binning operation. This operation is exactly the
     same as applying a mean filter over an image, but in this case, it is applied to an
     Echogram.
-    """
+    """  # noqa: E501
     # Check range variable
     if range_var not in ["echo_range", "depth"]:
         raise ValueError("`range_var` must be either `echo_range` or `depth`.")
@@ -137,10 +135,11 @@ def mask_transient_noise(
     elif func == "nanmedian":
         # Warn when `func=nanmedian` since the sorting overhead makes it incredibly slow compared to
         # other non-sorting aggregations like `nanmean`.
-        logger.warning(
+        warnings.warn(
             "`func=nanmedian` is an incredibly slow operation due to the overhead sorting. "
             "We plan to add the Fielding Transient Noise Filter in the future"
-            "described here: https://github.com/OSOceanAcoustics/echopype/issues/1352"
+            "described here: https://github.com/OSOceanAcoustics/echopype/issues/1352",
+            category=ResourceWarning,
         )
         func = np.nanmedian
 
@@ -209,8 +208,8 @@ def mask_impulse_noise(
 
     Additionally, code was derived from echopy's numpy single-channel implementation of
     impulse noise masking and translated into xarray code:
-    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_impulse.py # noqa
-    """
+    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_impulse.py
+    """  # noqa: E501
     # Check range variable
     if range_var not in ["echo_range", "depth"]:
         raise ValueError("`range_var` must be either `echo_range` or `depth`.")
@@ -306,8 +305,8 @@ def mask_attenuated_signal(
 
     Additionally, code was derived from echopy's numpy single-channel implementation of
     attenuation signal masking and translated into xarray code:
-    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_attenuated.py # noqa
-    """
+    https://github.com/open-ocean-sounding/echopy/blob/master/echopy/processing/mask_attenuated.py
+    """  # noqa: E501
     # Check range variable
     if range_var not in ["echo_range", "depth"]:
         raise ValueError("`range_var` must be either `echo_range` or `depth`.")
@@ -394,11 +393,15 @@ def estimate_background_noise(
         background_noise_max = extract_dB(background_noise_max)
 
     # Compute transmission loss
-    spreading_loss = 20 * np.log10(ds_Sv["echo_range"].where(ds_Sv["echo_range"] >= 1, other=1))
-    absorption_loss = 2 * ds_Sv["sound_absorption"] * ds_Sv["echo_range"]
+    echo_range = ds_Sv["echo_range"]
+
+    transmission_loss = (
+        20 * np.log10(echo_range.where(echo_range >= 1, other=1))  # spreading
+        + 2 * ds_Sv["sound_absorption"] * echo_range  # absorption
+    )
 
     # Compute power binned averages
-    power_cal = _log2lin(ds_Sv["Sv"] - spreading_loss - absorption_loss)
+    power_cal = _log2lin(ds_Sv["Sv"] - transmission_loss)
     power_cal_binned_avg = 10 * np.log10(
         power_cal.coarsen(
             ping_time=ping_num,
@@ -426,8 +429,7 @@ def estimate_background_noise(
         noise.reindex({"ping_time": power_cal["ping_time"]}, method="ffill").assign_coords(
             ping_time=ds_Sv["ping_time"]
         )
-        + spreading_loss
-        + absorption_loss
+        + transmission_loss
     )
 
     return Sv_noise
@@ -440,7 +442,6 @@ def remove_background_noise(
     range_sample_num: int,
     background_noise_max: str = None,
     SNR_threshold: str = "3.0dB",
-    use_gpu="auto",
 ) -> xr.Dataset:
     """
     Remove noise by using estimates of background noise
@@ -458,12 +459,6 @@ def remove_background_noise(
         The upper limit for background noise expected under the operating conditions.
     SNR_threshold : str, default "3.0dB"
         Acceptable signal-to-noise ratio, default to 3 dB.
-    use_gpu : bool or {"auto"}, default "auto"
-        GPU acceleration strategy:
-
-        * ``"auto"`` — use GPU when CuPy + CUDA are available.
-        * ``True``   — require GPU; raises ``RuntimeError`` if unavailable.
-        * ``False``  — force CPU-only computation.
 
     Returns
     -------
@@ -479,74 +474,19 @@ def remove_background_noise(
         and remove echosounder background noise.
         ICES Journal of Marine Sciences 64(6): 1282–1291.
     """
-    from ..utils.gpu import resolve_use_gpu
-
     if SNR_threshold is not None:
         # Extract dB float value
         SNR_threshold = extract_dB(SNR_threshold)
 
-    noise_max_dB = None
-    if background_noise_max is not None:
-        noise_max_dB = extract_dB(background_noise_max)
+    # Compute Sv_noise
+    Sv_noise = estimate_background_noise(
+        ds_Sv, ping_num, range_sample_num, background_noise_max=background_noise_max
+    )
 
-    _do_gpu = resolve_use_gpu(use_gpu)
-
-    if _do_gpu:
-        from .gpu_noise_est import estimate_noise_gpu
-        from ..mask.gpu_mask import noise_corrected_sv_gpu
-
-        # GPU path: operate per channel on 2-D numpy arrays
-        sv_da = ds_Sv["Sv"]
-        echo_range = ds_Sv["echo_range"]
-        spreading_loss_da = 20 * np.log10(echo_range.where(echo_range >= 1, other=1))
-        absorption_loss_da = 2 * ds_Sv["sound_absorption"] * echo_range
-
-        channels = sv_da["channel"].values if "channel" in sv_da.dims else [None]
-        noise_list, corr_list = [], []
-        for ch in channels:
-            if ch is not None:
-                sv_ch = sv_da.sel(channel=ch).values
-                sl_ch = spreading_loss_da.sel(channel=ch).values
-                al_ch = absorption_loss_da.sel(channel=ch).values
-            else:
-                sv_ch = sv_da.values
-                sl_ch = spreading_loss_da.values
-                al_ch = absorption_loss_da.values
-
-            sv_noise_ch = estimate_noise_gpu(
-                sv_ch, echo_range.sel(channel=ch).values if ch is not None else echo_range.values,
-                sl_ch, al_ch, ping_num, range_sample_num, noise_max=noise_max_dB,
-            )
-            sv_corr_ch = noise_corrected_sv_gpu(sv_ch, sv_noise_ch)
-            # Apply SNR threshold
-            if SNR_threshold is not None:
-                snr = sv_ch - sv_noise_ch
-                sv_corr_ch = np.where(snr >= SNR_threshold, sv_corr_ch, np.nan)
-
-            noise_list.append(sv_noise_ch)
-            corr_list.append(sv_corr_ch)
-
-        # Reassemble into xarray matching the original coords
-        if "channel" in sv_da.dims:
-            noise_arr = np.stack(noise_list, axis=0)
-            corr_arr = np.stack(corr_list, axis=0)
-            Sv_noise = xr.DataArray(noise_arr, dims=sv_da.dims, coords=sv_da.coords)
-            corrected_Sv = xr.DataArray(corr_arr, dims=sv_da.dims, coords=sv_da.coords)
-        else:
-            Sv_noise = xr.DataArray(noise_list[0], dims=sv_da.dims, coords=sv_da.coords)
-            corrected_Sv = xr.DataArray(corr_list[0], dims=sv_da.dims, coords=sv_da.coords)
-
-        logger.info("remove_background_noise: used GPU path")
-    else:
-        # CPU / xarray path (original implementation)
-        Sv_noise = estimate_background_noise(
-            ds_Sv, ping_num, range_sample_num, background_noise_max=background_noise_max
-        )
-        linear_corrected_Sv = _log2lin(ds_Sv["Sv"]) - _log2lin(Sv_noise)
-        corrected_Sv = _lin2log(linear_corrected_Sv.where(linear_corrected_Sv > 0, other=np.nan))
-        corrected_Sv = corrected_Sv.where(
-            corrected_Sv - Sv_noise > SNR_threshold, other=np.nan
-        )
+    # Correct Sv for noise
+    linear_corrected_Sv = _log2lin(ds_Sv["Sv"]) - _log2lin(Sv_noise)
+    corrected_Sv = _lin2log(linear_corrected_Sv.where(linear_corrected_Sv > 0, other=np.nan))
+    corrected_Sv = corrected_Sv.where(corrected_Sv - Sv_noise > SNR_threshold, other=np.nan)
 
     # Assemble output dataset
     ds_Sv["Sv_noise"] = Sv_noise
@@ -588,18 +528,12 @@ def detect_transient(ds: xr.Dataset, method: str, params: dict) -> xr.DataArray:
     (e.g. ``"fielding"``, ``"matecho"``). Any optional arguments omitted in
     ``params`` are filled by that method’s own defaults.
 
-    Common expectations
-    -------------------
-    - ``ds`` must contain Sv in dB (default variable name ``"Sv"``).
-    - Sv should include at least ``ping_time`` and a vertical/range coordinate
-      (e.g. ``range_sample`` or a ``depth``).
-    - Returned mask is aligned to Sv (same dims/order) with semantics
-      **True = VALID (keep)**, **False = transient noise**.
-
     Parameters
     ----------
     ds : xr.Dataset
-        Acoustic dataset with Sv and required coordinates.
+        Acoustic dataset with Sv and required coordinates. Must contain Sv in dB
+        (default variable name ``"Sv"``) and include at least ``ping_time`` and a vertical/range
+        coordinate (e.g. ``range_sample`` or a ``depth``).
     method : str
         Name of the detection method. Supported:
           - ``"fielding"``  → modified Fielding-style deep transient detector
@@ -609,9 +543,7 @@ def detect_transient(ds: xr.Dataset, method: str, params: dict) -> xr.DataArray:
         Method-specific keyword arguments (see below). Omitted keys fall back to
         the method’s defaults.
 
-    Method-specific arguments
-    -------------------------
-    fielding
+    When method == "fielding", params can contain:
         var_name : str, default "Sv"
             Name of the Sv variable (dB).
         range_var : str, default "depth"
@@ -632,7 +564,7 @@ def detect_transient(ds: xr.Dataset, method: str, params: dict) -> xr.DataArray:
             Number of initial pings treated as uncomputable in the auxiliary mask
             (note: they are still kept/VALID unless you decide otherwise).
 
-    matecho
+    When method == "matecho", params can contain:
         var_name : str, default "Sv"
             Name of the Sv variable (dB).
         range_var : str, default "depth"
@@ -656,7 +588,8 @@ def detect_transient(ds: xr.Dataset, method: str, params: dict) -> xr.DataArray:
         min_window : float, default 20
             Minimum usable window height (m); skip if smaller.
 
-    ryan (**TODO**)
+    When method == "ryan", params can contain:
+        ryan (**TODO**)
 
 
     Returns

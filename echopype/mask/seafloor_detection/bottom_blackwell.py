@@ -1,7 +1,6 @@
 import numpy as np
 import scipy.ndimage as ndima
 import xarray as xr
-from scipy.signal import convolve2d
 
 from echopype.mask.seafloor_detection.utils import _check_inputs, _parse_blackwell_thresholds
 from echopype.utils.compute import _lin2log, _log2lin
@@ -99,7 +98,12 @@ def bottom_blackwell(
     phi = phi.transpose("range_sample", "ping_time")
 
     ping_time = Sv_sel.coords["ping_time"]
-    r = depth_sel.isel(ping_time=0).values
+
+    # Use the ping with the deepest valid depth instead of assuming ping_time=0
+    max_depth_per_ping = depth_sel.max(dim="range_sample", skipna=True)
+    deepest_ping_idx = int(max_depth_per_ping.argmax(dim="ping_time").values)
+
+    r = depth_sel.isel(ping_time=deepest_ping_idx).values
 
     # Define core detection range
     r0_idx = np.nanargmin(abs(r - r0))
@@ -109,13 +113,26 @@ def bottom_blackwell(
     thetachunk = theta[r0_idx:r1_idx, :]
     phichunk = phi[r0_idx:r1_idx, :]
 
-    # Build angle masks
-    ktheta = np.ones((wtheta, wtheta)) / wtheta**2
-    kphi = np.ones((wphi, wphi)) / wphi**2
-
     # Angle masks
-    thetamaskchunk = convolve2d(thetachunk, ktheta, "same", boundary="symm") ** 2 > ttheta
-    phimaskchunk = convolve2d(phichunk, kphi, "same", boundary="symm") ** 2 > tphi
+    thetamaskchunk = (
+        ndima.uniform_filter(
+            thetachunk,
+            size=wtheta,
+            mode="reflect",
+        )
+        ** 2
+        > ttheta
+    )
+
+    phimaskchunk = (
+        ndima.uniform_filter(
+            phichunk,
+            size=wphi,
+            mode="reflect",
+        )
+        ** 2
+        > tphi
+    )
     anglemaskchunk = thetamaskchunk | phimaskchunk
 
     # Apply Blackwell algorithm

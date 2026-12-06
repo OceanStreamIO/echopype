@@ -5,9 +5,6 @@ import numpy as np
 import xarray as xr
 
 from ..echodata import EchoData
-from ..utils.log import _init_logger
-
-logger = _init_logger(__name__)
 
 
 def compute_invalid_check(lat_var: xr.DataArray, lon_var: xr.DataArray, validity_check: str):
@@ -105,21 +102,21 @@ def check_loc_vars_validity(
         if validity_check in ["missing", "all_nan"]:
             raise ValueError(output_message)
         elif validity_check in ["some_nan", "some_zero"]:
-            logger.warning(output_message)
+            warnings.warn(output_message, category=UserWarning)
 
 
-def check_and_drop_loc_time_dim_duplicates(da: xr.DataArray, time_dim_name: str) -> xr.DataArray:
-    """Check for and drop duplicates in time_dim_name.
-
-    If duplicate time values are found, they are removed (keeping the first
-    occurrence) and a warning is logged. The deduplicated DataArray is returned.
-    """
+def check_and_drop_loc_time_dim_duplicates(
+    da: xr.DataArray,
+    time_dim_name: str,
+    extra_msg: str = "",
+) -> xr.DataArray:
+    """Check for and drop duplicates in time_dim_name."""
     time_vals = da[time_dim_name].data
     if len(np.unique(time_vals)) != len(time_vals):
         n_total = len(time_vals)
         n_unique = len(np.unique(time_vals))
         warnings.warn(
-            f'Dropped {n_total - n_unique} duplicate value(s) in "{time_dim_name}".',
+            f'Dropped {n_total - n_unique} duplicate value(s) in "{time_dim_name}".' + extra_msg,
             UserWarning,
             stacklevel=2,
         )

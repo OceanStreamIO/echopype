@@ -1,145 +1,49 @@
-# Echopype Upstream Contribution Status
+# OceanStream fork of echopype: status against upstream
 
-**Fork:** OceanStreamIO/echopype (branch: `oceanstream-integration`)
-**Base:** OSOceanAcoustics/echopype `main` @ `f8213393`
-**Date:** 2026-03-11
-**Test baseline:** 921 passed, 0 failed, 16 skipped, 53 xfailed (Python 3.12, xarray 2026.2, zarr 3.1.5)
+| | |
+|---|---|
+| Fork | `OceanStreamIO/echopype`, branch `oceanstream-fm` |
+| Base | `echostack-org/echopype` `main` at `2a9f2860` (2026-11-26) |
+| Distribution | `oceanstream-echopype` on PyPI |
+| Python | `>=3.12,<3.15` (upstream requires 3.13; nothing in the code needs it, and MareNostrum 5 modules stop at 3.12) |
+| Test baseline | 2026-12-06, Python 3.12 (numpy 2.5, xarray 2026.9, pandas 3.1, zarr 3.4), suites `calibrate`, `convert`, `commongrid`, `consolidate`, `echodata`, `clean`: 647 passed, 14 skipped, 32 xfailed; 183 not run here (they need the MinIO and HTTP test services of upstream CI) |
 
----
+The branch was rebuilt on upstream `main` on 2026-12-06 to get upstream's handling of EK80 files that mix CW and FM pings (#1508): conversion writes power, complex CW and complex FM samples into separate beam groups, labelled by `Sonar/waveform_encode_descr`, and `compute_Sv` picks the group for the requested `waveform_mode` and `encode_mode`. The previous branch, `oceanstream-integration` (split from upstream on 2026-03-17), is kept unchanged.
 
-## Summary
+## Commits carried on top of upstream
 
-We maintain an echopype fork for the [Oceanstream](https://github.com/OceanStreamIO) project,
-processing echosounder data from Saildrone autonomous vehicles. During integration with
-real-world EK80 data (including partial recordings, mixed beam types, and sparse GPS), we
-identified and fixed several robustness issues in echopype's conversion, calibration,
-consolidation, and commongrid modules.
+| Commit | Change | From `oceanstream-integration` | Upstream candidate |
+|---|---|---|---|
+| `703bc4f6` | Packaging as `oceanstream-echopype`, Python 3.12 floor, fork docs | setup.cfg name, dc9e9761 | no |
+| `01bff339` | `to_zarr`/`to_netcdf` write every group in one DataTree call; `EchoData.tree` property; zero-length dimensions | a9bc6843, 66dfd488, 0d60333f (convert part) | yes: upstream saves only `Beam_group1` and `Beam_group2`, so a file with power, complex CW and complex FM groups loses one on save |
+| `1a6a3198` | Measured `sound_speed` / `sound_absorption` in the Environment group (from CTD casts) take precedence over the formulas | f3dab3c7 | maybe |
+| `658f1acc` | NASC: reduced positions fall back with a warning, distance joins on `ping_time`, `distance_max` attribute, `frequency_nominal` drops a conflicting `ping_time` coordinate | 0a33d234, d1a8fd96 (on top of upstream #1698) | yes, small |
+| `7b937d8f` | MVBS/NASC: lat/lon on `(channel, ping_time)` collapsed to 1-D | 2e96a51a (without its flox pin) | yes |
+| `1f21b875` | `open_converted` tolerates a missing `Platform/NMEA` group; local `.zarr` paths are not wrapped in `fsspec.get_mapper` (zarr 3) | 2644365c | yes |
+| `85593fd8` | `downsample_upsample_along_depth` uses `<range_var>_bins`; `EchoData.from_file` accepts a store | e6630c35 (without the logging part) | yes |
+| `87088f4e` | EK80 complex Sv counts the beam sectors that carry data: a single-beam channel stored next to split-beam ones was multiplied by the padded count (+4.8 dB) | c93006b3 (CPU part) | yes: the bug is in upstream `main` |
+| `a4de40ae` | Network tests on NOAA files: mixed CW/FM (EX1903L2), multiplexed CW (RR2205), per-ping `env_params` | 568876e3 (its case, as a conversion test) | yes, if upstream accepts network tests |
 
-All fixes are backward-compatible, do not change output semantics for valid data, and pass
-the full upstream test suite. We're starting with **3 focused PRs** — the highest-value,
-easiest-to-review changes — with more to follow based on maintainer feedback.
+## Dropped from `oceanstream-integration`
 
----
+Already upstream, or made obsolete by #1508: e7a776b4, c3744940, 6ac03b66, 623ef158, 9197d196, 0d60333f (coding and set_groups_base parts), 55165f73, 406a66d5, 568876e3 (upstream removed `_get_chan_dict`; multiplexed CW channels are calibrated correctly by upstream, see the RR2205 test).
 
-## PRs (Round 1)
+## Parked on `oceanstream-integration`, not ported
 
-| # | Branch | Title | Files | +/- |
-|---|--------|-------|-------|-----|
-| 1 | `oceanstream/fix-type-hint-and-scalar-extraction` | Type annotation + scalar extraction | 2 | +2/−2 |
-| 2 | `oceanstream/fix-zero-length-dims` | Zero-length dims in conversion | 3 | +168/−95 |
-| 3 | `oceanstream/fix-splitbeam-mixed-types` | Mixed beam types in split-beam (+ test) | 2 | +79/−11 |
-| 4 | `oceanstream/ci-pip-cache-concurrency` | CI: pip caching, concurrency, auto workers | 2 | +12/−3 |
-| 5 | `oceanstream/fix-add-location-duplicate-times` | Deduplicate times in add_location (fixes #1478) | 3 | +33/−19 |
+CUDA calibration and pulse compression (14c9e3b1, 13fa6694) and `PingAccumulator` (c05cf22a, 21d9fbbf, eb15f135, 4a7fa285, 3fefa7ed).
 
-**Total:** 7 files changed, ~249 insertions, ~108 deletions
+## Behaviour that differs from `oceanstream-integration`
 
----
+- **WBT power data, effective pulse duration (upstream #1621).** `oceanstream-integration` used `transmit_duration_nominal` in the Sv equation for all power channels. Upstream computes `tau_effective` from the transmit signal for WBT channels (GPT channels keep the nominal duration) and validates the result against Matecho and pyEcholab to about 5 mdB. On the EX1903L2 70 kHz WBT channel at 2.048 ms, `tau_effective` is 1.849 ms, which raises Sv by 0.44 dB.
+- **Mixed GPT + WBT power groups.** When a power beam group holds both GPT and WBT channels, upstream's `tau_effective` calculation fails for the whole group (`ValueError('v cannot be empty')`, from the GPT channels' missing filter coefficients) and falls back to the nominal duration for every channel, with a `RuntimeWarning`. A WBT channel therefore gets a different Sv depending on whether it shares its group with GPT channels. Not changed here.
+- **File layouts.** Files with different beam-group layouts (for example all-CW and mixed CW/FM files of the same day) cannot be combined with `combine_echodata` (deprecated upstream); compute Sv per file and join afterwards.
 
-## PR Details
+## Open points to raise upstream
 
-### PR 1: Trivial bug fixes — type annotation + xarray scalar extraction
-
-**Branch:** `oceanstream/fix-type-hint-and-scalar-extraction`
-**Files:**
-- `echopype/clean/api.py` — `SNR_threshold: float` → `SNR_threshold: str` (type hint doesn't match default `"3.0dB"`)
-- `echopype/calibrate/cal_params.py` — `.data.tolist().upper()` → `.values.item().upper()` (canonical xarray scalar extraction)
-
-**Rationale:** Two obvious one-liner fixes. No behavioral change.
-
----
-
-### PR 2: Handle zero-length dimensions in raw file conversion
-
-**Branch:** `oceanstream/fix-zero-length-dims`
-**Files:**
-- `echopype/convert/api.py` — `has_zero_length_dim()` and `remove_zero_length_vars()` utilities; guards on every group save; `.sizes.values()` for xarray 2026.2 compat
-- `echopype/convert/set_groups_base.py` — Empty ping time guard in `_nan_timestamp_handler()`
-- `echopype/utils/coding.py` — NaN time skip in `set_time_encodings()`; zero-length/scalar chunk handling in `set_zarr_encodings()`
-
-**Rationale:** Partial or corrupted raw files (common in autonomous vehicle deployments like Saildrone) produce groups with zero-length dimensions. Save operations crash on chunk calculations (division by zero). These guards prevent crashes while preserving all valid data.
-
-**Reproduction:** Process a truncated EK80 `.raw` file where some channels have no pings recorded.
-
----
-
-### PR 3: Support mixed beam types in split-beam angle computation
-
-**Branch:** `oceanstream/fix-splitbeam-mixed-types`
-**Files:**
-- `echopype/consolidate/split_beam_angle.py` — Main logic
-- `echopype/tests/consolidate/test_consolidate_integration.py` — New test
-
-**Changes:**
-- Add `SUPPORTED_BEAM_TYPES` constant (types 1, 17, 49, 65, 81)
-- Use dask-safe scalar extraction (`.values.item()`) for `beam_type`
-- Skip unsupported beam types with `logger.warning()` instead of crashing
-- Track `valid_channels` for partial results
-
-**Test:** `test_add_splitbeam_angle_partial_valid_channels` — creates a mixed dataset with both split-beam and single-beam channels, verifies the function processes valid channels and skips invalid ones.
-
-**Rationale:** Real EK80 data routinely mixes split-beam and single-beam channels. The current code crashes on unsupported beam types.
-
----
-
-## Deferred PRs (Round 2)
-
-The following changes are ready but held back to keep review load manageable. All are independent and can be submitted after Round 1 is merged:
-
-| Branch | Title | Scope | Files |
-|--------|-------|-------|-------|
-| `oceanstream/fix-ek80-filter-robustness` | EK80 filter coefficient robustness | ~32 lines | `calibrate/ek80_complex.py` |
-| `oceanstream/fix-ek80-partial-data` | EK80 partial data conversion guards | ~22 lines | `convert/set_groups_ek80.py` |
-| `oceanstream/feat-ctd-env-priority` | CTD-enriched env param priority | ~12 lines | `calibrate/env_params.py` |
-| `oceanstream/fix-commongrid-robustness` | Commongrid + distance calculation | ~33 lines | `commongrid/api.py`, `commongrid/utils.py` |
-| `oceanstream/fix-bin-dim-zarr-logging` | Dynamic bin dim + Zarr guard + logging | ~18 lines | `clean/utils.py`, `echodata/echodata.py`, `utils/log.py` |
-
----
-
-## CI Improvement PR
-
-| Branch | Title | Files |
-|--------|-------|-------|
-| `oceanstream/ci-pip-cache-concurrency` | CI: pip caching, concurrency groups, auto workers | `pr.yaml`, `build.yaml` |
-
-**Changes:**
-- **Pip caching:** Add `cache: pip` to all `setup-python` steps (Linux + Windows in `pr.yaml`, Linux in `build.yaml`) — avoids re-downloading ~200 MB of wheels on every run
-- **Concurrency groups:** Cancel in-progress runs when a new push arrives on the same branch/PR — eliminates wasted CI minutes on superseded commits
-- **`NUM_WORKERS: auto`:** Let pytest-xdist auto-detect optimal parallelism (`nproc` on Linux, `ncpu` on macOS/Windows) instead of hardcoding 2 — GitHub-hosted runners have 4 vCPUs
-
----
-
-## Excluded from Upstream
-
-The following fork-specific changes are intentionally **not** included in any upstream PR:
-
-| Change | Reason |
-|--------|--------|
-| `@add_processing_level` decorator removals | Oceanstream pipeline incompatibility |
-| `Sv_corrected` → `Sv` output variable renaming | Fork-specific convention |
-| Validation/assertion removals | Fork-specific permissiveness |
-| `coarsen(depth=...)` changes | Fork-specific depth handling |
-| `tests/conftest.py` enhancements | Repo/CI-specific; could be proposed separately |
-| `PORTING_REPORT.md` | Fork-internal documentation |
-| `echopype/clean/noise_est.py` | New file, fork-specific |
-
----
-
-## Testing
-
-All PRs were verified against the full test suite:
-
-```
-pytest -vvv -rx --numprocesses=2 --cov=echopype --log-cli-level=WARNING
-# 921 passed, 16 skipped, 53 xfailed, 2 xpassed
-```
-
-Each PR branch contains only its targeted changes and can be tested independently:
-
-```bash
-# PR-specific test commands
-pytest echopype/tests/calibrate/ -v -k "ek80"              # PRs 3, 6
-pytest echopype/tests/convert/ -v                            # PRs 2, 4
-pytest echopype/tests/consolidate/ -v -k "splitbeam"        # PR 5
-pytest echopype/tests/commongrid/ -v                         # PR 7
-pytest echopype/tests/clean/ -v                              # PRs 1, 8
-```
+- Saving EchoData with three beam groups (fixed here in `01bff339`).
+- Sector count for NaN-padded single-beam channels (fixed here in `87088f4e`).
+- FMD pings are dropped during conversion without a warning.
+- `tau_effective` fallback is all-or-nothing per power group (see above).
+- `range_mod_TVG_EK`: GPT channels in EK80 files get both the EK80 offset (`c * tau / 4`) and the EK60 two-sample offset. To check against pyEcholab before reporting; `oceanstream-integration` does the same, so it does not change our numbers.
+- `Sonar/transducer_name` is `ES18` for all four channels of the EX1903L2 files (18 kHz GPT, 70 kHz WBT, 120 and 200 kHz GPT).
+- `echopype/tests/conftest.py` fetches `ts_spectrum_example_data.zip`, which the `v0.11.1a2` data release does not have (it has `ts_spectrum_test_data.zip`); the 404 stops the loop before `bi500_test_data.zip`.

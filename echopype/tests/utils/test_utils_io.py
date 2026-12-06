@@ -58,7 +58,7 @@ def test_sanitize_file_path(file_path, should_fail, file_type):
         (os.path.join('folder', 'new_test.nc'), 'zarr'),
         (os.path.join('folder', 'path', 'new_test.nc'), 'netcdf4'),
         ('folder/', 'netcdf4'),
-        ('s3://ooi-raw-data/', 'netcdf4'),
+        ('s3://data-output/', 'netcdf4'),
         (Path('folder/'), 'netcdf4'),
         (Path('folder/new_test.nc'), 'netcdf4'),
         # Zarr tests
@@ -73,12 +73,12 @@ def test_sanitize_file_path(file_path, should_fail, file_type):
         ('https://example.com/test.zarr', 'zarr'),
         ('https://example.com/', 'zarr'),
         ('https://example.com/test.nc', 'netcdf4'),
-        ('s3://ooi-raw-data/new_test.zarr', 'zarr'),
-        ('s3://ooi-raw-data/new_test.nc', 'netcdf4'),
+        ('s3://data-output/new_test.zarr', 'zarr'),
+        ('s3://data-output/new_test.nc', 'netcdf4'),
     ],
 )
 @pytest.mark.integration
-def test_validate_output_path(save_path, engine, minio_bucket):
+def test_validate_output_path(save_path, engine, s3_storage_options):
     output_root_path = os.path.join('.', 'echopype', 'test_data', 'dump')
     source_file = 'test.raw'
     if engine == 'netcdf4':
@@ -96,11 +96,7 @@ def test_validate_output_path(save_path, engine, minio_bucket):
 
     output_storage_options = {}
     if save_path and save_path.startswith("s3://"):
-        output_storage_options = dict(
-            client_kwargs=dict(endpoint_url="http://localhost:9000/"),
-            key="minioadmin",
-            secret="minioadmin",
-        )
+        output_storage_options = s3_storage_options
 
     try:
         output_path = validate_output_path(
@@ -125,7 +121,7 @@ def test_validate_output_path(save_path, engine, minio_bucket):
                 assert str(e) == 'Only local netcdf4 is supported.'
             else:
                 assert isinstance(e, PermissionError) is True
-        elif save_path == 's3://ooi-raw-data/new_test.nc':
+        elif save_path == 's3://data-output/new_test.nc':
             assert isinstance(e, ValueError) is True
             assert str(e) == 'Only local netcdf4 is supported.'
 
@@ -181,7 +177,7 @@ def mock_unix_return(*args: Tuple[str, ...]):
     ]
 )
 @pytest.mark.unit
-def test_env_indep_joinpath_mock_return(save_path: str, is_windows: bool, is_cloud: bool, monkeypatch):
+def test_env_indep_joinpath_mock_return(save_path: str, is_windows: bool, is_cloud: bool, monkeypatch):  # noqa: E501
     """
     Tests the function ``env_indep_joinpath`` using a mock return on varying OS and cloud
     path scenarios by adding a folder and a file to the input ``save_path``.
@@ -277,13 +273,13 @@ def test_env_indep_joinpath_os_dependent(save_path: str, is_windows: bool, is_cl
         pytest.param(42, {}, None,
                      marks=pytest.mark.xfail(
                          strict=True,
-                         reason='This test should fail because source_ds is not of the correct type.')
+                         reason='This test should fail because source_ds is not of the correct type.')  # noqa: E501
                      ),
         pytest.param(xr.DataArray(), {}, None),
         pytest.param({}, 42, None,
                      marks=pytest.mark.xfail(
                          strict=True,
-                         reason='This test should fail because storage_options is not of the correct type.')
+                         reason='This test should fail because storage_options is not of the correct type.')  # noqa: E501
                      ),
         (xr.Dataset(attrs={"test": 42}), {}, None),
         (os.path.join('folder', 'new_test.nc'), {}, 'netcdf4'),
@@ -325,3 +321,44 @@ def test_init_ep_dir(monkeypatch):
     assert echopype.utils.io.ECHOPYPE_DIR.exists() is True
 
     temp_user_dir.cleanup()
+
+
+def test_check_file_permissions_fsmap_writes_inside_target(tmp_path):
+    """check_file_permissions must probe inside the target store, not its parent (#1098)."""
+    from echopype.utils.io import check_file_permissions
+
+    fs = fsspec.filesystem('file')
+    target = tmp_path / 'combined_files'
+    target.mkdir()
+
+    # record where the probe file is opened (it is deleted again, so it can't
+    # be observed after the fact)
+    opened = []
+    real_open = fs.open
+
+    def _record_open(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    fs.open = _record_open
+    check_file_permissions(fsspec.FSMap(str(target), fs))
+
+    assert opened
+    # the probe path uses fsspec's forward-slash convention; normalize both
+    # sides so the parent-dir check is OS-independent (Windows uses os.sep '\\').
+    target_dir = str(target).replace(os.sep, '/')
+    assert all(p.replace(os.sep, '/').rsplit('/', 1)[0] == target_dir for p in opened)
+    assert list(target.iterdir()) == []
+
+
+def test_check_file_permissions_fsmap_creates_missing_store(tmp_path):
+    """A not-yet-created store should be created and pass the permission check (#1098)."""
+    from echopype.utils.io import check_file_permissions
+
+    fs = fsspec.filesystem('file')
+    target = tmp_path / 'new_store.zarr'
+
+    check_file_permissions(fsspec.FSMap(str(target), fs))
+
+    assert target.is_dir()
+    assert list(target.iterdir()) == []

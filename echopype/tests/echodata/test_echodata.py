@@ -18,7 +18,7 @@ import pytest
 import xarray as xr
 import numpy as np
 
-from utils import get_mock_echodata, check_consolidated
+from utils import get_mock_echodata, check_consolidated  # noqa: F401
 
 @pytest.fixture
 def ek60_path(test_path):
@@ -46,8 +46,8 @@ def single_ek60_zarr(test_path):
             "s3://data/ek60/ncei-wcsd/Summer2017-D20170615-T190214.zarr",
             **dict(
                 client_kwargs=dict(endpoint_url="http://localhost:9000/"),
-                key="minioadmin",
-                secret="minioadmin",
+                key="s3admin",
+                secret="s3admin",
             ),
         ),
     ],
@@ -243,7 +243,7 @@ class TestEchoData:
     def test_nbytes(self, converted_zarr):
         ed = self.create_ed(converted_zarr)
         assert isinstance(ed.nbytes, float)
-        assert ed.nbytes == 4690060.0
+        assert ed.nbytes == 4687964.0
 
     def test_repr(self, converted_zarr):
         zarr_path_string = str(converted_zarr.absolute())
@@ -257,7 +257,7 @@ class TestEchoData:
             ├── Provenance: contains metadata about how the SONAR-netCDF4 version of the data were obtained.
             ├── Sonar: contains sonar system metadata and sonar beam groups.
             │   └── Beam_group1: contains backscatter power (uncalibrated) and other beam or channel-specific data, including split-beam angle data when they exist.
-            └── Vendor_specific: contains vendor-specific information about the sonar and the data."""
+            └── Vendor_specific: contains vendor-specific information about the sonar and the data."""  # noqa: E501
         )
         ed = self.create_ed(converted_raw_path=converted_zarr)
         actual = "\n".join(x.rstrip() for x in repr(ed).split("\n"))
@@ -269,7 +269,7 @@ class TestEchoData:
         assert hasattr(ed, "_repr_html_")
         html_repr = ed._repr_html_().strip()
         assert (
-            f"""<div class="xr-obj-type">EchoData: standardized raw data from {zarr_path_string}</div>"""
+            f"""<div class="xr-obj-type">EchoData: standardized raw data from {zarr_path_string}</div>"""  # noqa: E501
             in html_repr
         )
 
@@ -332,19 +332,14 @@ class TestEchoData:
         # clean up the zarr file
         shutil.rmtree(zarr_path)
 
-# TODO: Add test_open_converted with zarr v3 test data since format changed. open_converted works but needs a test.
+# TODO: Add test_open_converted with zarr v3 test data since format changed. open_converted works but needs a test.  # noqa: E501
 
 @pytest.mark.integration
-def test_open_converted(ek60_converted_zarr, minio_bucket):  # noqa
+def test_open_converted(ek60_converted_zarr, s3_storage_options):  # noqa
     def _check_path(zarr_path):
-        storage_options = {}
         if zarr_path.startswith("s3://"):
-            storage_options = dict(
-                client_kwargs=dict(endpoint_url="http://localhost:9000/"),
-                key="minioadmin",
-                secret="minioadmin",
-            )
-        return storage_options
+            return s3_storage_options
+        return {}
 
     storage_options = {}
     if not isinstance(ek60_converted_zarr, fsspec.FSMap):
@@ -381,7 +376,7 @@ def test_open_converted(ek60_converted_zarr, minio_bucket):  # noqa
 #                 "temperature": ("time3", np.arange(50)),
 #             },
 #             coords={
-#                 "time3": np.arange("2017-06-20T01:00", "2017-06-20T01:25", np.timedelta64(30, "s"), dtype="datetime64[ns]")
+#                 "time3": np.arange("2017-06-20T01:00", "2017-06-20T01:25", np.timedelta64(30, "s"), dtype="datetime64[ns]")  # noqa: E501
 #             }
 #         ),
 #         data_kind="stationary"
@@ -411,7 +406,7 @@ def test_open_converted(ek60_converted_zarr, minio_bucket):  # noqa
 #         ),
 #         data_kind="mobile"
 #     )
-#     if "latitude" in ed["Platform"] and "longitude" in ed["Platform"] and sonar_model != "AD2CP" and not np.isnan(ed["Platform"]["time1"]).all():
+#     if "latitude" in ed["Platform"] and "longitude" in ed["Platform"] and sonar_model != "AD2CP" and not np.isnan(ed["Platform"]["time1"]).all():  # noqa: E501
 #         ed.compute_range(mobile_env_params, azfp_cal_type, ek_waveform_mode)
 #     else:
 #         try:
@@ -798,7 +793,7 @@ def test_convert_legacy_versions_ek80(legacy_datatree, legacy_datatree_filename)
 
 
 @pytest.mark.unit
-def test_echodata_delete(caplog, ek60_path):
+def test_echodata_delete(recwarn, ek60_path):
     """
     Check for correct removal behavior and no warnings captured in echodata delete.
     """
@@ -829,24 +824,18 @@ def test_echodata_delete(caplog, ek60_path):
                     # Break at the first associated file since there is only one unique file
                     temp_zarr_path = zarr_stores[0].root
                     break
-        
+
         if temp_zarr_path:
             break
-    
+
     # Check that temp zarr path exists
     assert os.path.exists(temp_zarr_path)
-
-    # Turn on logger verbosity
-    echopype.utils.log.verbose(override=False)
 
     # Delete temp zarr in temp zarr path
     ed.__del__()
 
-    # Turn off logger verbosity
-    echopype.utils.log.verbose(override=True)
-
     # Check that no exceptions were wrapped by warnings
-    assert not any("Warning: Exception ignored in:" in record.message for record in caplog.records)
+    assert not any("Warning: Exception ignored in:" in str(record.message) for record in recwarn)
 
     # Check that it doesn't exist
     assert not os.path.exists(temp_zarr_path)

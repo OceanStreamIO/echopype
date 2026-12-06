@@ -7,16 +7,6 @@ import xarray as xr
 from scipy import signal
 
 from ..convert.set_groups_ek80 import DECIMATION, FILTER_IMAG, FILTER_REAL
-from ..utils.gpu import (
-    gpu_fftconvolve,
-    gpu_signal_convolve,
-    has_cuda,
-    to_cpu,
-    to_gpu,
-)
-from ..utils.log import _init_logger
-
-logger = _init_logger(__name__)
 
 
 def tapered_chirp(
@@ -25,12 +15,13 @@ def tapered_chirp(
     slope,
     transmit_frequency_start,
     transmit_frequency_stop,
+    drop_last_hanning_zero=False,
 ):
     """
     Create the chirp replica following implementation from Lars Anderson.
 
-    Ref source: https://github.com/CRIMAC-WP4-Machine-learning/CRIMAC-Raw-To-Svf-TSf/blob/main/Core/Calculation.py  # noqa
-    """
+    Ref source: https://github.com/CRIMAC-WP4-Machine-learning/CRIMAC-Raw-To-Svf-TSf/blob/main/Core/Calculation.py
+    """  # noqa: E501
 
     tau = transmit_duration_nominal
     f0 = transmit_frequency_start
@@ -45,7 +36,12 @@ def tapered_chirp(
     w = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(0, L, 1) / (L - 1)))
     N = len(y)
     w1 = w[0 : int(len(w) / 2)]
-    w2 = w[int(len(w) / 2) : -1]
+    if drop_last_hanning_zero:
+        # pyEcholab implementation drops the last value in the hanning window (which is zero)
+        w2 = w[int(len(w) / 2) : -1]
+    else:
+        # CRIMAC implementation keeps the last value
+        w2 = w[int(len(w) / 2) :]
     i0 = 0
     i1 = len(w1)
     i2 = N - len(w2)
@@ -71,41 +67,14 @@ def filter_decimate_chirp(coeff_ch: Dict, y_ch: np.array, fs: float):
     # Get values
 
     # WBT filter and decimation
-    try:
-        ytx_wbt = gpu_signal_convolve(y_ch, coeff_ch["wbt_fil"])
-    except ValueError:
-        ytx_wbt = gpu_signal_convolve(y_ch, coeff_ch["wbt_fil"].flatten())
-
-    # Handle the wbt_decifac array
-    if isinstance(coeff_ch["wbt_decifac"], np.ndarray):
-        unique_values = np.unique(coeff_ch["wbt_decifac"])
-        wbt_decimation_factor = int(unique_values[0])
-    else:
-        wbt_decimation_factor = int(coeff_ch["wbt_decifac"])
-
-    ytx_wbt_deci = ytx_wbt[0::wbt_decimation_factor]
+    ytx_wbt = signal.convolve(y_ch, coeff_ch["wbt_fil"])
+    ytx_wbt_deci = ytx_wbt[0 :: int(coeff_ch["wbt_decifac"])]
 
     # PC filter and decimation
-    try:
-        ytx_pc = gpu_signal_convolve(ytx_wbt_deci, coeff_ch["pc_fil"])
-    except ValueError:
-        ytx_pc = gpu_signal_convolve(ytx_wbt_deci, coeff_ch["pc_fil"].flatten())
-
-    pc_decifac = coeff_ch["pc_decifac"]
-    if isinstance(pc_decifac, np.ndarray):
-        unique_pc_decifac = np.unique(pc_decifac)
-        if len(unique_pc_decifac) == 1:
-            pc_decimation_factor = int(unique_pc_decifac[0])
-        else:
-            raise ValueError(f"Multiple pc_decifac values found: {unique_pc_decifac}")
-    else:
-        pc_decimation_factor = int(pc_decifac)
-
-    ytx_pc_deci = ytx_pc[0::pc_decimation_factor]
-    total_decimation_factor = wbt_decimation_factor * pc_decimation_factor
-
+    ytx_pc = signal.convolve(ytx_wbt_deci, coeff_ch["pc_fil"])
+    ytx_pc_deci = ytx_pc[0 :: int(coeff_ch["pc_decifac"])]
     ytx_pc_deci_time = (
-        np.arange(ytx_pc_deci.size) * 1 / fs * total_decimation_factor
+        np.arange(ytx_pc_deci.size) * 1 / fs * coeff_ch["wbt_decifac"] * coeff_ch["pc_decifac"]
     )
 
     return ytx_pc_deci, ytx_pc_deci_time
@@ -173,6 +142,12 @@ def get_filter_coeff(vend: xr.Dataset) -> Dict:
         A dictionary indexed by ``channel`` and values being dictionaries containing
         filter coefficients and decimation factors for constructing the transmit replica.
     """
+    # Select first index of filter time, which is of length 1. This ensures that the
+    # coefficient and decimation arrays are of shape (n,) instead of shape (1, n,).
+    # TODO: is n here the number of channels?
+    if "filter_time" in vend.dims:
+        vend = vend.isel(filter_time=0)
+
     coeff = defaultdict(dict)
     for ch_id in vend["channel"].values:
         # filter coefficients and decimation factor
@@ -209,7 +184,7 @@ def get_tau_effective(
     tau_effective = {}
     for ch, ytx in ytx_dict.items():
         if waveform_mode == "BB":
-            ytxa = gpu_fftconvolve(ytx, np.flip(np.conj(ytx))) / np.linalg.norm(ytx) ** 2
+            ytxa = signal.convolve(ytx, np.flip(np.conj(ytx))) / np.linalg.norm(ytx) ** 2
             ptxa = np.abs(ytxa) ** 2
         elif waveform_mode == "CW":
             ptxa = np.abs(ytx) ** 2  # energy of transmit signal
@@ -238,6 +213,7 @@ def get_transmit_signal(
     coeff: Dict,
     waveform_mode: str,
     fs: Union[float, xr.DataArray],
+    drop_last_hanning_zero: bool = False,
 ):
     """Reconstruct transmit signal and compute effective pulse length.
 
@@ -251,6 +227,10 @@ def get_transmit_signal(
     waveform_mode : str
         ``CW`` for CW-mode samples, either recorded as complex or power samples
         ``BB`` for BB-mode samples, recorded as complex samples
+    drop_last_hanning_zero: bool, default False
+        If true, uses the pyEcholab implementation of dropping the hanning window's
+        last index value (which is zero). Else, follows the CRIMAC implementation and
+        keeps the last zero. This is here for CI test purposes.
 
     Return
     ------
@@ -267,7 +247,6 @@ def get_transmit_signal(
     # Generate all transmit replica
     y_all = {}
     y_time_all = {}
-    # TODO: expand to deal with the case with varying non-NaN tx param across ping_time
     tx_param_names = [
         "transmit_duration_nominal",
         "slope",
@@ -276,16 +255,23 @@ def get_transmit_signal(
     ]
     for ch in beam["channel"].values:
         tx_params = {}
+        fs_chan = fs.sel(channel=ch).data if isinstance(fs, xr.DataArray) else fs
         for p in tx_param_names:
-            # Extract beam values and filter out NaNs
-            beam_values = np.unique(beam[p].sel(channel=ch))
-            # Filter out NaN values
-            beam_values_without_nan = beam_values[~np.isnan(beam_values)]
-            tx_params[p] = beam_values_without_nan
+            if waveform_mode == "CW" and p in [
+                "transmit_frequency_start",
+                "transmit_frequency_stop",
+            ]:
+                tx_params[p] = np.unique(beam["frequency_nominal"].sel(channel=ch).values)
+            else:
+                # Extract beam values and filter out NaNs
+                beam_values = np.unique(beam[p].sel(channel=ch))
+                # Filter out NaN values
+                beam_values_without_nan = beam_values[~np.isnan(beam_values)]
+                tx_params[p] = beam_values_without_nan
             if tx_params[p].size != 1:
                 raise TypeError("File contains changing %s!" % p)
-        fs_chan = fs.sel(channel=ch).data if isinstance(fs, xr.DataArray) else fs
         tx_params["fs"] = fs_chan
+        tx_params["drop_last_hanning_zero"] = drop_last_hanning_zero
         y_ch, _ = tapered_chirp(**tx_params)
         # Filter and decimate chirp template
         y_ch, y_tmp_time = filter_decimate_chirp(coeff_ch=coeff[ch], y_ch=y_ch, fs=fs_chan)
@@ -309,8 +295,6 @@ def _convolve_per_channel(backscatter_subset: np.ndarray, replica_dict: dict, ch
     When this function is used in `compress_pulse`, the array that is being sent
     as backscatter subset corresponds to a specific `ping_time` and `beam`, from
     the backscatter array.
-
-    Uses GPU-accelerated FFT convolution when CUDA is available.
     """
     # Return if all 0s
     if np.all(backscatter_subset == 0.0 + 0.0j):
@@ -322,11 +306,10 @@ def _convolve_per_channel(backscatter_subset: np.ndarray, replica_dict: dict, ch
         for ch_seq, channel in enumerate(channels):
             # Extract replica values
             replica = replica_dict[str(channel.values)]
-            # GPU-accelerated FFT convolution
-            full_conv = gpu_fftconvolve(
+            # Convolve backscatter and chirp replica
+            convolved[:, ch_seq] = signal.convolve(
                 backscatter_subset[:, ch_seq], replica, mode="full"
-            )
-            convolved[:, ch_seq] = full_conv[replica.size - 1 :]
+            )[replica.size - 1 :]
         return convolved
 
 
@@ -403,12 +386,6 @@ def get_norm_fac(chirp: Dict) -> xr.DataArray:
     norm_fac = []
     ch_all = []
     for ch, tx in chirp.items():
-        if has_cuda():
-            tx_gpu = to_gpu(np.asarray(tx))
-            import cupy as _cp
-
-            norm_fac.append(float(to_cpu(_cp.sum(_cp.abs(tx_gpu) ** 2))))
-        else:
-            norm_fac.append(np.linalg.norm(tx) ** 2)
+        norm_fac.append(np.linalg.norm(tx) ** 2)
         ch_all.append(ch)
     return xr.DataArray(norm_fac, coords={"channel": ch_all})

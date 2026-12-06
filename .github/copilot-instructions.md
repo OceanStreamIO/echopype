@@ -34,7 +34,7 @@ This is a fork of [echopype](https://github.com/OSOceanAcoustics/echopype) maint
 - **Docstrings:** NumPy style — use `Parameters`, `Returns`, `Raises` sections
 - **Type hints:** Use throughout; use `TYPE_CHECKING` blocks for import-cycle-prone types
 - **Type aliases:** `SonarModelsHint`, `PathHint`, `FileFormatHint`, `EngineHint` from `core.py`
-- **Logging:** `_init_logger(__name__)` from `utils/log.py` — never bare `print()`
+- **Messages:** `warnings.warn(..., category=...)`, as upstream does since it removed `utils/log.py` — never bare `print()`
 - **Line length:** 100 characters
 
 ## Data Handling Patterns
@@ -50,8 +50,7 @@ This is a fork of [echopype](https://github.com/OSOceanAcoustics/echopype) maint
 
 ```bash
 # Install for development
-pip install -e ".[plot]"
-pip install -r requirements-dev.txt
+pip install -e ".[plot]" --group test   # pip >= 25.1; or `uv pip install -e ".[plot]" --group test`
 
 # Run tests (parallel)
 pytest -vvv -rx --numprocesses=2 --cov=echopype --log-cli-level=WARNING
@@ -71,4 +70,4 @@ pytest -m integration   # Needs test data + Docker services
 - Calibration/parsing uses abstract base classes (`CalibrateBase`, `ParseBase`, `SetGroupsBase`) — subclass per sonar model
 - `EchoData` group names follow SONAR-netCDF4: `Top-level`, `Environment`, `Platform`, `Platform/NMEA`, `Sonar`, `Sonar/Beam_groupN`, `Vendor_specific`, `Provenance`
 - Test fixtures provide `test_path` dict for data directories and `dump_output_dir` for temp output
-- Python 3.11+ required
+- Python 3.12+ (this fork; upstream requires 3.13+)

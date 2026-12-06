@@ -7,18 +7,14 @@ Covers:
 - Coordinate inheritance (write_inherited_coords)
 """
 
-import shutil
-from pathlib import Path
-
 import numpy as np
 import pytest
 import xarray as xr
+from utils import get_mock_echodata
 from xarray import DataTree
 
-from echopype.echodata.echodata import EchoData
 from echopype.convert.api import _save_groups_to_file
-
-from utils import get_mock_echodata
+from echopype.echodata.echodata import EchoData
 
 
 @pytest.fixture
@@ -145,6 +141,7 @@ class TestRoundtripZarr:
         # Verify data arrays were written (zarr v3 read has pre-existing
         # compatibility issues, so just check the store structure)
         import zarr
+
         store = zarr.open_group(str(zarr_path), mode="r")
         env_group = store["Environment"]
         assert "sound_speed_indicative" in env_group
@@ -156,13 +153,13 @@ class TestRoundtripZarr:
         rich_ed.to_zarr(str(zarr_path), overwrite=True)
 
         import zarr
+
         store = zarr.open_group(str(zarr_path), mode="r")
         vs = store["Vendor_specific"]
         assert "cal_channel_id" in vs
-        np.testing.assert_array_equal(
-            np.array(vs["cal_channel_id"][:]).astype(str),
-            ["ch1", "ch2"],
-        )
+        # zarr 3 with numpy >= 2 may return StringDType, which cannot be cast
+        # to a fixed-width str dtype; compare as Python strings instead.
+        assert [str(v) for v in vs["cal_channel_id"][:]] == ["ch1", "ch2"]
 
 
 # ---------------------------------------------------------------------------
@@ -280,3 +277,46 @@ class TestDaskRoundtrip:
             np.array(store["backscatter"][:]),
             data.compute(),
         )
+
+
+# ---------------------------------------------------------------------------
+# More than two beam groups (EK80 power + complex CW + complex FM, echopype#1508)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def three_beam_groups_ed():
+    """A mock EchoData with Sonar/Beam_group1..3, each holding one variable."""
+    ed = get_mock_echodata()
+    tree = ed._tree
+    for i, kind in enumerate(["complex_FM", "complex_CW", "power"], start=1):
+        ds = xr.Dataset(
+            {"backscatter_r": (("ping_time",), np.arange(3, dtype="float32") + i)},
+            coords={
+                "ping_time": np.array(
+                    ["2019-07-06T12:00:00", "2019-07-06T12:00:01", "2019-07-06T12:00:02"],
+                    dtype="datetime64[ns]",
+                )
+            },
+            attrs={"beam_mode": kind},
+        )
+        tree[f"Sonar/Beam_group{i}"] = DataTree(ds)
+    ed._set_tree(tree)
+    ed._load_tree()
+    return ed
+
+
+class TestThreeBeamGroups:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("engine, name", [("zarr", "three.zarr"), ("netcdf4", "three.nc")])
+    def test_all_beam_groups_saved(self, three_beam_groups_ed, tmp_path, engine, name):
+        """Every Sonar/Beam_groupN is written, not only the first two."""
+        out = tmp_path / name
+        _save_groups_to_file(three_beam_groups_ed, out, engine=engine)
+        tree = xr.open_datatree(str(out), engine=engine)
+        for i in (1, 2, 3):
+            node = tree[f"Sonar/Beam_group{i}"]
+            np.testing.assert_array_equal(
+                node["backscatter_r"].values, np.arange(3, dtype="float32") + i
+            )
+        tree.close()
