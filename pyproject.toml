@@ -57,7 +57,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/OceanStreamIO/echopype"
-Source = "https://github.com/OceanStreamIO/echopype/tree/oceanstream-fm"
+Source = "https://github.com/OceanStreamIO/echopype/tree/oceanstream-integration"
 Issues = "https://github.com/OceanStreamIO/echopype/issues"
 Upstream = "https://github.com/echostack-org/echopype"
 Documentation = "https://echopype.readthedocs.io"
