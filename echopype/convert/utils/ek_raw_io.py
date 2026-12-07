@@ -497,8 +497,8 @@ class RawSimradFile(BufferedReader):
             dgram_header["channel"] = struct.unpack("h", self._read_bytes(2))[0]
             self._seek_bytes(-18, SEEK_CUR)
         elif dgram_header["type"].startswith("RAW3"):
-            chan_id = struct.unpack("128s", self._read_bytes(128))
-            dgram_header["channel_id"] = chan_id.strip("\x00")
+            chan_id = struct.unpack("128s", self._read_bytes(128))[0]
+            dgram_header["channel_id"] = chan_id.decode("latin_1").strip("\x00")
             self._seek_bytes(-(16 + 128), SEEK_CUR)
         else:
             self._seek_bytes(-16, SEEK_CUR)
