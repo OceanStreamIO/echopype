@@ -14,3 +14,7 @@ include *.txt
 prune echopype/test_data
 prune echopype/tests
 exclude .gitattributes
+
+# Fork release tooling
+prune scripts
+exclude Makefile

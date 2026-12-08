@@ -4,7 +4,7 @@
 |---|---|
 | Fork | `OceanStreamIO/echopype`, branch `oceanstream-integration` |
 | Base | `echostack-org/echopype` `main` at `2a9f2860` (2026-11-26) |
-| Distribution | `oceanstream-echopype` on PyPI |
+| Distribution | `oceanstream-echopype` on PyPI, released with `make release-prepare` and `make release-publish` (`make release-status` shows the state); the fork-only `Makefile` and `scripts/release.py` stay out of the sdist |
 | Python | `>=3.12,<3.15` (upstream requires 3.13; nothing in the code needs it, and MareNostrum 5 modules stop at 3.12) |
 | Test baseline | 2026-12-06, Python 3.12 (numpy 2.5, xarray 2026.9, pandas 3.1, zarr 3.4), suites `calibrate`, `convert`, `commongrid`, `consolidate`, `echodata`, `clean`: 647 passed, 14 skipped, 32 xfailed; 183 not run here (they need the MinIO and HTTP test services of upstream CI) |
 
