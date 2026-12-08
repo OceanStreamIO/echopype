@@ -23,6 +23,7 @@ The branch was rebuilt on upstream `main` on 2026-12-06 to get upstream's handli
 | `85593fd8` | `downsample_upsample_along_depth` uses `<range_var>_bins`; `EchoData.from_file` accepts a store | e6630c35 (without the logging part) | yes |
 | `87088f4e` | EK80 complex Sv counts the beam sectors that carry data: a single-beam channel stored next to split-beam ones was multiplied by the padded count (+4.8 dB) | c93006b3 (CPU part) | yes: the bug is in upstream `main` |
 | `a4de40ae` | Network tests on NOAA files: mixed CW/FM (EX1903L2), multiplexed CW (RR2205), per-ping `env_params` | 568876e3 (its case, as a conversion test) | yes, if upstream accepts network tests |
+| `0db7c7db` | `RawSimradFile.peek()` reads a RAW3 datagram's channel id (it raised `'tuple' object has no attribute 'strip'`), so the parser can skip past a corrupt datagram instead of failing (0.11.1a5) | none (found on EX1903L2) | yes: the bug is in upstream `main` |
 
 ## Dropped from the 0.11.1a3 branch
 
@@ -42,6 +43,7 @@ CUDA calibration and pulse compression (14c9e3b1, 13fa6694) and `PingAccumulator
 
 - Saving EchoData with three beam groups (fixed here in `01bff339`).
 - Sector count for NaN-padded single-beam channels (fixed here in `87088f4e`).
+- `peek()` on RAW3 datagrams while resyncing after a corrupt datagram (fixed here in `0db7c7db`).
 - FMD pings are dropped during conversion without a warning.
 - `tau_effective` fallback is all-or-nothing per power group (see above).
 - `range_mod_TVG_EK`: GPT channels in EK80 files get both the EK80 offset (`c * tau / 4`) and the EK60 two-sample offset. To check against pyEcholab before reporting; 0.11.1a3 does the same, so it does not change our numbers.
